@@ -47,7 +47,7 @@ cp .env.example .env
 Install `@tetherto/wdk` and `@tetherto/wdk-wallet-evm` in your app alongside it.
 
 - **Node.js:** 22 or newer resolves the `default` export, `index.js`. It uses the global `fetch`, `AbortController` and `URL`.
-- **Bare:** 1.35 or newer resolves the `bare` export, `bare.js`. That file installs `bare-node-runtime` globals and loads the module with `bare-node-runtime/imports`. The floor comes from `bare-module`, which a fresh install resolves with `engines.bare >=1.35.0`. If your Bare app imports `ethers` or WDK itself, load your code with the same import map: `import 'bare-node-runtime/global'` and then `import './app.js' with { imports: 'bare-node-runtime/imports' }`. List `bare-node-runtime` in your app's own dependencies to import it; pnpm does not expose a package's dependencies to your app. Tests run register, `getSwidgeProtocol` and `swidge` with `bare` 1.38.0 from the packed package.
+- **Bare:** 1.37 or newer resolves the `bare` export, `bare.js`. That file installs `bare-node-runtime` globals and loads the module with `bare-node-runtime/imports`. The floor comes from `bare-realm` and `bare-type`, which a fresh install resolves with `engines.bare >=1.37.0`. If your Bare app imports `ethers` or WDK itself, load your code with the same import map: `import 'bare-node-runtime/global'` and then `import './app.js' with { imports: 'bare-node-runtime/imports' }`. List `bare-node-runtime` in your app's own dependencies to import it; pnpm does not expose a package's dependencies to your app. Tests run register, `getSwidgeProtocol` and `swidge` with `bare` 1.38.0 from the packed package.
 - **Bundlers:** bundle for Bare with the `bare` condition and for Node with `default`, and keep `bare-node-runtime` and its `imports` map in a Bare bundle. Bundled builds are untested; the tests load the package unbundled.
 
 ## Configure
@@ -213,7 +213,7 @@ Replacement tracking belongs to the wallet. A supplied hash is not checked to be
 | `COULD_NOT_MET_THRESHOLD` | Fynd's executable minimum is below `minAmountOut`. | Requote, or lower `minAmountOut`. |
 | `NO_ROUTE_FOUND` | Fynd has no route for the pair. | Try another pair or route through a listed token. |
 | `INSUFFICIENT_LIQUIDITY` | Fynd's routes cannot fill the amount. | Try a smaller amount. |
-| `FEE_ESTIMATE_UNAVAILABLE` | A network cap was requested, but the full network cost cannot be estimated. | Approve first, use Ethereum, BNB Smart Chain or Polygon, or omit the network cap. |
+| `FEE_ESTIMATE_UNAVAILABLE` | A network cap was requested, but the full network cost cannot be estimated. | Approve first, use Ethereum, BNB Smart Chain, Polygon or Arc, or omit the network cap. |
 | `APPROVAL_FAILED` | An approval reverted, was dropped, or left the allowance short. Arrives as `FyndExecutionError`. An approval that times out also arrives as `FyndExecutionError` at stage `approval confirmation`, with `reason` undefined. | Check the approval hash in `transactions`, then retry. |
 | `EXECUTION_IN_PROGRESS` | Another `swidge` from this account is still running. | Wait for it to return. |
 

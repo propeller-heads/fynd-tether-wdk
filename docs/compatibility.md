@@ -14,7 +14,7 @@
 
 `@tetherto/wdk-wallet-evm` appears only in JSDoc types, and each release pins `@tetherto/wdk-wallet` exactly. As a dependency it would install a second `wdk-wallet` in every app. The module never imports core, so `@tetherto/wdk` is only a dev dependency.
 
-The package is ESM JavaScript with committed, hand-maintained declarations in `types/`. It needs Node.js 22+ or Bare 1.35+, and Bare loads it through a conditional entrypoint.
+The package is ESM JavaScript with committed, hand-maintained declarations in `types/`. It needs Node.js 22+ or Bare 1.37+, and Bare loads it through a conditional entrypoint.
 
 `@tetherto/wdk-wallet` is a caret range on purpose. `WDK.registerProtocol` checks `instanceof SwidgeProtocol` against core's copy of `@tetherto/wdk-wallet`, and core declares a caret range, so the module must resolve the same copy. EVM beta.21 pins its own wallet beta.21, so account errors can come from a second copy and cross-package `instanceof` checks on them are unreliable.
 
