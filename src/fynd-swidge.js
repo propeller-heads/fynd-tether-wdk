@@ -52,12 +52,15 @@ import { FyndExecutionError } from './errors.js'
  *   quoteSender?: string,
  *   timeoutMs?: number,
  *   approvalTimeoutMs?: number,
- *   deadlineSeconds?: number
+ *   deadlineSeconds?: number,
+ *   jitRouter?: boolean
  * }} FyndConfig
  */
 
 const ERC20 = new Interface(['function approve(address spender,uint256 amount) returns (bool)'])
 const USDT = '0xdac17f958d2ee523a2206206994597c13d831ec7'
+// Gas FyndJITRouter needs beyond eth_estimateGas when a builder's route replaces the quoted one.
+const JIT_GAS_HEADROOM = 41000n
 // Chains without an L1 data fee, where WDK's gas estimate covers the whole network cost.
 const COMPLETE_FEE_ESTIMATE_CHAINS = new Set([1, 56, 137])
 // WDK takes each nonce from the pending transaction count, so overlapping executions from one
@@ -78,6 +81,7 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
   #settings
   #approvalTimeoutMs
   #deadlineSeconds
+  #jit
   #api
   /** @type {Promise<void> | undefined} */
   #routerCheck
@@ -105,12 +109,17 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
     if (!Number.isSafeInteger(this.#deadlineSeconds) || this.#deadlineSeconds <= 0) {
       throw new ValueError('deadlineSeconds must be a positive safe integer.')
     }
+    // JIT router mode only changes Ethereum swaps; other chains have no FyndJITRouter.
+    if (config.jitRouter !== undefined && typeof config.jitRouter !== 'boolean') {
+      throw new ValueError('jitRouter must be a boolean.')
+    }
+    this.#jit = config.jitRouter ?? false
     cap(config.maxNetworkFeeBps, 'maxNetworkFeeBps')
     cap(config.maxProtocolFeeBps, 'maxProtocolFeeBps')
     if (config.quoteSender !== undefined) address(config.quoteSender, 'quoteSender')
     this.#api = new FyndApi({
       baseUrl: config.baseUrl, selfHostedUrl: config.selfHostedUrl, apiKey: config.apiKey,
-      timeoutMs: config.timeoutMs, chain: this.#chainName
+      timeoutMs: config.timeoutMs, chain: this.#chainName, jitRouter: this.#jit && 'jitRouter' in this.#chain
     })
   }
 
@@ -173,32 +182,40 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
     let submissionUnknown = false
     let spent = 0n
     try {
-      for (const approvalAmount of prepared.approvals) {
-        stage = approvalAmount === 0n ? 'allowance reset' : 'approval'
-        submissionUnknown = true
-        const submitted = await account.approve({ token: prepared.request.tokenIn, spender: this.#chain.router, amount: approvalAmount })
-        // Record the hash before fee parsing or receipt lookup can fail.
-        if (!isHexString(submitted.hash, 32)) throw new ValueError('WDK returned an invalid approval hash.')
-        transactions.push({ hash: submitted.hash, chain: this.#chain.id, type: 'approval' })
-        submissionUnknown = false
-        stage = 'approval confirmation'
-        const receipt = await account.waitForTransaction(submitted.hash, { target: 'confirmed', timeout: this.#approvalTimeoutMs })
-        if (!['confirmed', 'final'].includes(receipt.finality) || receipt.success !== true) {
-          throw new SwidgeError('Approval did not confirm successfully.', { reason: 'APPROVAL_FAILED' })
+      // Approve the router the quote names, then requote. In JIT router mode the requote can name
+      // the other Ethereum router: approve that one too, once. Any other shortfall stops.
+      for (let round = 1; prepared.approvals.length; round++) {
+        const spender = prepared.transaction.to
+        for (const approvalAmount of prepared.approvals) {
+          stage = approvalAmount === 0n ? 'allowance reset' : 'approval'
+          submissionUnknown = true
+          const submitted = await account.approve({ token: prepared.request.tokenIn, spender, amount: approvalAmount })
+          // Record the hash before fee parsing or receipt lookup can fail.
+          if (!isHexString(submitted.hash, 32)) throw new ValueError('WDK returned an invalid approval hash.')
+          transactions.push({ hash: submitted.hash, chain: this.#chain.id, type: 'approval' })
+          submissionUnknown = false
+          stage = 'approval confirmation'
+          const receipt = await account.waitForTransaction(submitted.hash, { target: 'confirmed', timeout: this.#approvalTimeoutMs })
+          if (!['confirmed', 'final'].includes(receipt.finality) || receipt.success !== true) {
+            throw new SwidgeError('Approval did not confirm successfully.', { reason: 'APPROVAL_FAILED' })
+          }
+          spent += amount(receipt.fee, 'approval receipt fee', true)
         }
-        spent += amount(receipt.fee, 'approval receipt fee', true)
-      }
-      if (transactions.length) {
         stage = 'quote refresh'
         prepared = await this.#prepare(options, true)
-        if (prepared.approvals.length) {
+        if (prepared.approvals.length && (round === 2 || prepared.transaction.to === spender)) {
           throw new SwidgeError('Allowance remains insufficient after approval.', { reason: 'ALLOWANCE_INSUFFICIENT' })
         }
         await this.#enforceLimits(prepared, limits)
       }
       stage = 'swap submission'
+      /** @type {{to: string, data: string, value: bigint, gasLimit?: bigint}} */
+      let transaction = prepared.transaction
+      if ('jitRouter' in this.#chain && transaction.to === this.#chain.jitRouter) {
+        transaction = { ...transaction, gasLimit: await this.#jitGasLimit(account, transaction) }
+      }
       submissionUnknown = true
-      const submitted = await account.sendTransaction(prepared.transaction)
+      const submitted = await account.sendTransaction(transaction)
       if (!isHexString(submitted.hash, 32)) throw new ValueError('WDK returned an invalid swap hash.')
       transactions.push({ hash: submitted.hash, chain: this.#chain.id, type: 'source' })
       submissionUnknown = false
@@ -300,7 +317,7 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
     if (quote.minimum < minimumForSlippage(netOutput, request.slippage)) {
       throw new SwidgeError('The executable minimum exceeds the requested slippage.', { reason: 'SLIPPAGE_TOO_HIGH' })
     }
-    let transaction = validateTransaction(quote, request, this.#chain, clientFee)
+    let transaction = validateTransaction(quote, request, this.#chain, clientFee, this.#jit)
     if (quote.minimum < request.minAmountOut) {
       throw new SwidgeError('The executable minimum is below minAmountOut.', { reason: 'COULD_NOT_MET_THRESHOLD' })
     }
@@ -309,7 +326,8 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
       const signature = await this.#account.signTypedData(clientFeeTypedData(transaction, this.#chain))
       transaction = insertSignature(transaction, quote.signatureOffset, signature)
     }
-    const approvals = await this.#approvalAmounts(request.tokenIn, request.amountIn)
+    // Approve the contract the quote sends to: on Ethereum, Fynd may choose FyndJITRouter.
+    const approvals = await this.#approvalAmounts(request.tokenIn, request.amountIn, transaction.to)
     const network = await this.#networkEstimate(quote, transaction, request.tokenIn, approvals)
     return { quote, request, transaction, approvals, network }
   }
@@ -350,10 +368,26 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
     }
   }
 
-  /** @param {string} tokenIn @param {bigint} amountIn */
-  async #approvalAmounts (tokenIn, amountIn) {
+  /**
+   * eth_estimateGas covers only the quoted route. A route a builder stored for the swap needs
+   * more gas, and a swap that runs out of it reverts whole: the quoted route does not run as a
+   * fallback. Unused headroom is not charged. WDK has no public gas estimate, so this reads the
+   * ethers provider its EVM accounts keep in `_provider`.
+   * @param {WritableAccount} account @param {{to:string,data:string,value:bigint}} transaction
+   */
+  async #jitGasLimit (account, transaction) {
+    const provider = /** @type {{_provider?: import('ethers').Provider}} */ (/** @type {unknown} */ (account))._provider
+    if (typeof provider?.estimateGas !== 'function') {
+      throw new SwidgeError('The account exposes no provider to estimate the FyndJITRouter gas limit.',
+        { reason: 'FEE_ESTIMATE_UNAVAILABLE' })
+    }
+    return await provider.estimateGas({ from: await account.getAddress(), ...transaction }) + JIT_GAS_HEADROOM
+  }
+
+  /** @param {string} tokenIn @param {bigint} amountIn @param {string} spender */
+  async #approvalAmounts (tokenIn, amountIn, spender) {
     if (tokenIn === NATIVE || !this.#account) return []
-    const allowance = amount(await this.#account.getAllowance(tokenIn, this.#chain.router), 'allowance', true)
+    const allowance = amount(await this.#account.getAllowance(tokenIn, spender), 'allowance', true)
     if (allowance >= amountIn) return []
     return this.#chain.id === 1 && tokenIn === USDT && allowance > 0n ? [0n, amountIn] : [amountIn]
   }
@@ -373,7 +407,7 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
     let total = 0n
     let complete = COMPLETE_FEE_ESTIMATE_CHAINS.has(this.#chain.id) && approvals.length === 0
     for (const approval of approvals) {
-      const data = ERC20.encodeFunctionData('approve', [this.#chain.router, approval])
+      const data = ERC20.encodeFunctionData('approve', [transaction.to, approval])
       try {
         total += amount((await account.quoteSendTransaction({ to: tokenIn, value: 0n, data })).fee, 'approval estimate')
       } catch {

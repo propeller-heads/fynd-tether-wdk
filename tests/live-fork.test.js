@@ -1,8 +1,9 @@
 // Copyright 2026 PropellerHeads AG
 
-// Opt-in: runs the adapter against Fynd and Tycho's deployed Ethereum router on an Anvil
-// mainnet fork. Set ETHEREUM_RPC_URL (a mainnet RPC that can serve recent state) and either
-// FYND_API_KEY for the hosted API or FYND_SELF_HOSTED_URL for your own Ethereum Fynd server.
+// Opt-in: runs the adapter against Fynd and Tycho's deployed Ethereum router (or FyndJITRouter,
+// with FYND_JIT_ROUTER=true and an enrolled key) on an Anvil mainnet fork. Set ETHEREUM_RPC_URL
+// (a mainnet RPC that can serve recent state) and either FYND_API_KEY for the hosted API or
+// FYND_SELF_HOSTED_URL for your own Ethereum Fynd server.
 // No real funds move.
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -28,6 +29,7 @@ const routerAbi = new Interface([
   'function sequentialSwap(uint256,address,address,uint256,uint256,address,(uint32,address,uint256,uint256,bytes) clientFeeParams,bytes)',
   'function splitSwap(uint256,address,address,uint256,uint256,uint256,address,(uint32,address,uint256,uint256,bytes) clientFeeParams,bytes)'
 ])
+const jitRouterAbi = ['function ROUTER() view returns (address)', 'function ROUTER_DOMAIN_SEPARATOR() view returns (bytes32)']
 const swap = { fromToken: ZeroAddress, toToken: USDC, fromTokenAmount: 10n ** 16n }
 
 let anvil, provider, wdk, account, fynd, sender
@@ -57,7 +59,9 @@ describe.skipIf(!(apiKey || selfHostedUrl) || !forkUrl)('Fynd and the deployed E
     }
     wdk = new WDK(mnemonic)
       .registerWallet('ethereum', WalletManagerEvm, { provider, chainId: 1 })
-      .registerProtocol('ethereum', 'fynd', FyndSwidgeProtocol, { chainId: 1, ...(selfHostedUrl ? { selfHostedUrl } : { apiKey }) })
+      .registerProtocol('ethereum', 'fynd', FyndSwidgeProtocol, {
+        chainId: 1, jitRouter: process.env.FYND_JIT_ROUTER === 'true', ...(selfHostedUrl ? { selfHostedUrl } : { apiKey })
+      })
     account = await wdk.getAccount('ethereum', 0)
     sender = (await account.getAddress()).toLowerCase()
     await provider.send('anvil_setBalance', [sender, toBeHex(10n ** 18n)])
@@ -82,14 +86,19 @@ describe.skipIf(!(apiKey || selfHostedUrl) || !forkUrl)('Fynd and the deployed E
     expect({ name, version, chainId, verifyingContract: verifyingContract.toLowerCase() })
       .toEqual({ ...typed.domain, chainId: 1n })
     expect(await router.CLIENT_FEE_TYPEHASH()).toBe(id(TypedDataEncoder.from(typed.types).encodeType('ClientFee')))
+    // FyndJITRouter forwards to the pinned router and checks client fees under its domain.
+    const jitRouter = new Contract(CHAINS.ethereum.jitRouter, jitRouterAbi, provider)
+    expect((await jitRouter.ROUTER()).toLowerCase()).toBe(CHAINS.ethereum.router)
+    expect(await jitRouter.ROUTER_DOMAIN_SEPARATOR()).toBe(TypedDataEncoder.hashDomain(typed.domain))
   }, 60000)
 
-  it('settles a signed ETH to USDC swap through the deployed router', async () => {
+  it('settles a signed ETH to USDC swap through the contract Fynd chose', async () => {
     const usdc = new Contract(USDC, ['function balanceOf(address) view returns (uint256)'], provider)
     const before = await usdc.balanceOf(sender)
     const { result, submitted } = await signedSwap()
     const receipt = await account.waitForTransaction(result.hash, { target: 'confirmed', timeout: 30000 })
     expect(receipt.success).toBe(true)
+    expect([CHAINS.ethereum.router, CHAINS.ethereum.jitRouter]).toContain(submitted.to?.toLowerCase())
     const fee = routerAbi.parseTransaction(submitted).args.clientFeeParams
     expect([fee[0], fee[1].toLowerCase(), fee[2]]).toEqual([0n, sender, 0n])
     expect(await usdc.balanceOf(sender) - before).toBeGreaterThanOrEqual(result.toTokenAmountMin)

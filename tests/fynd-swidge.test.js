@@ -13,6 +13,7 @@ const USDT = '0xdac17f958d2ee523a2206206994597c13d831ec7'
 const SENDER = '0x1111111111111111111111111111111111111111'
 const RECEIVER = '0x2222222222222222222222222222222222222222'
 const ROUTER_NATIVE = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
+const JIT_ROUTER = '0x7e67f82476bb4bd4c5078f63e5a588dfd9cdd91e'
 const AMOUNT = 10000n
 const options = { fromToken: WETH, toToken: USDC, fromTokenAmount: AMOUNT, minAmountOut: 1n }
 const SIGNATURE = '0x' + 'ab'.repeat(65)
@@ -35,7 +36,7 @@ function harness ({ chainId = 1, allowance = AMOUNT, config = {}, mode = 'full' 
   const state = {
     allowance, encodedQuotes: 0, valuationQuotes: 0,
     grossOutput: 20000n, routerFee: 20n, minimum: 19881n, valuation: AMOUNT,
-    quotePatch: {}, infoPatch: {}, networkFee: 100n, ignoreClientFee: false, omitOffset: false,
+    quotePatch: {}, infoPatch: {}, destination: chain.router, networkFee: 100n, ignoreClientFee: false, omitOffset: false,
     tokens: [{ address: WETH, symbol: 'WETH', decimals: 18, quality: 100, tax: 0 }]
   }
   const approvals = new Map()
@@ -55,7 +56,9 @@ function harness ({ chainId = 1, allowance = AMOUNT, config = {}, mode = 'full' 
     }),
     sendTransaction: vi.fn(async () => ({ hash: SWAP_HASH, fee: 100n })),
     getTransaction: vi.fn(async () => ({ finality: 'confirmed', success: true, fee: 100n })),
-    signTypedData: vi.fn(async () => SIGNATURE)
+    signTypedData: vi.fn(async () => SIGNATURE),
+    // WDK EVM accounts keep their ethers provider here.
+    _provider: { estimateGas: vi.fn(async () => 150_000n) }
   }
   const fetchMock = vi.fn(async (url, request) => {
     if (url.endsWith('/info')) return Response.json({ chain_id: chain.id, router_address: chain.router, version: '0.107.1', ...state.infoPatch })
@@ -85,7 +88,7 @@ function harness ({ chainId = 1, allowance = AMOUNT, config = {}, mode = 'full' 
         '0x1234'
       ])
       quote.transaction = {
-        to: chain.router, value: order.token_in === ZeroAddress ? order.amount : '0',
+        to: state.destination, value: order.token_in === ZeroAddress ? order.amount : '0',
         data: data.replace(marker.slice(2), PLACEHOLDER.slice(2)),
         ...(fee && !state.omitOffset ? { client_fee_signature_offset: (data.indexOf(marker.slice(2)) - 2) / 2 } : {})
       }
@@ -127,7 +130,7 @@ describe('public quote and execution modes', () => {
     { chainId: 2 }, { chainId: '1' }, { chainId: undefined },
     { maxProtocolFeeBps: -1 }, { maxNetworkFeeBps: 1.5 }, { maxNetworkFeeBps: null },
     { quoteSender: 'invalid' }, { approvalTimeoutMs: 0 }, { deadlineSeconds: 0 }, { deadlineSeconds: 1.5 },
-    { selfHostedUrl: 'http://localhost:3000', apiKey: 'key' }
+    { selfHostedUrl: 'http://localhost:3000', apiKey: 'key' }, { jitRouter: 'true' }
   ])('rejects invalid public configuration %o', config => {
     expect(() => new FyndSwidgeProtocol(undefined, { chainId: 1, ...config })).toThrow(ValueError)
   })
@@ -277,6 +280,107 @@ describe('allowances, fresh execution and partial progress', () => {
       { hash: hash(1), chain: 1, type: 'approval' }, { hash: SWAP_HASH, chain: 1, type: 'source' }
     ])
     expect(result.fees[0].amount).toBe(110n)
+    expect(Object.keys(account.sendTransaction.mock.calls[0][0])).toEqual(['to', 'value', 'data'])
+  })
+
+  it('in JIT router mode, approves and sends to FyndJITRouter with 41k gas headroom, signing for the Tycho router', async () => {
+    const { api, account, state } = harness({ allowance: 0n, config: { jitRouter: true } })
+    state.destination = JIT_ROUTER
+    // This metadata is neither required nor a source of the spender/destination.
+    state.infoPatch = { to_address: SENDER }
+    await expect(api.quoteSwidge(options)).resolves.toMatchObject({ toTokenAmountMin: 19881n })
+    const estimate = account.quoteSendTransaction.mock.calls[0][0]
+    expect(new Interface(['function approve(address,uint256)']).decodeFunctionData('approve', estimate.data)[0].toLowerCase()).toBe(JIT_ROUTER)
+    const result = await api.swidge(options)
+    expect(account.approve).toHaveBeenCalledExactlyOnceWith({ token: WETH, spender: JIT_ROUTER, amount: AMOUNT })
+    const sent = account.sendTransaction.mock.calls[0][0]
+    expect(sent).toMatchObject({ to: JIT_ROUTER, gasLimit: 191_000n })
+    expect(account._provider.estimateGas).toHaveBeenCalledExactlyOnceWith({ from: SENDER, to: JIT_ROUTER, value: 0n, data: sent.data })
+    // The reported fee is the estimate without headroom: 100 for the swap plus the 10 approval.
+    expect(account.quoteSendTransaction).toHaveBeenLastCalledWith({ to: JIT_ROUTER, value: 0n, data: sent.data })
+    expect(result.fees[0]).toMatchObject({ type: 'network', amount: 110n })
+    expect(account.signTypedData.mock.calls[0][0].domain.verifyingContract).toBe(CHAINS.ethereum.router)
+  })
+
+  it('keeps confirmed approvals when a JIT gas estimate is unavailable, without submitting the swap', async () => {
+    const { api, account, state } = harness({ allowance: 0n, config: { jitRouter: true } })
+    state.destination = JIT_ROUTER
+    account._provider = undefined
+    await expect(api.swidge(options)).rejects.toMatchObject({
+      stage: 'swap submission', transactions: [{ hash: hash(1), type: 'approval' }], submissionUnknown: false,
+      cause: { reason: 'FEE_ESTIMATE_UNAVAILABLE' }
+    })
+    expect(account.sendTransaction).not.toHaveBeenCalled()
+  })
+
+  it('in vanilla mode, rejects a FyndJITRouter quote from an enrolled API key before any approval', async () => {
+    const { api, account, state } = harness({ allowance: 0n })
+    state.destination = JIT_ROUTER
+    await expect(api.quoteSwidge(options)).rejects.toMatchObject({ reason: 'UNSUPPORTED_ROUTER' })
+    await expect(api.swidge(options)).rejects.toMatchObject({ reason: 'UNSUPPORTED_ROUTER' })
+    expect(account.approve).not.toHaveBeenCalled()
+    expect(account.sendTransaction).not.toHaveBeenCalled()
+  })
+
+  // Fynd's nth quote names routers[n], or the last one. Each quote reads the allowance once, after
+  // Fynd answers, so the read sets the router of the next quote.
+  function switchingRouters (routers, { approvedTycho = true } = {}) {
+    const { api, account, state } = harness({ allowance: 0n, config: { jitRouter: true } })
+    const allowances = new Map()
+    let quotes = 0
+    state.destination = routers[0]
+    account.getAllowance.mockImplementation(async (_token, spender) => {
+      state.destination = routers[Math.min(++quotes, routers.length - 1)]
+      return spender === CHAINS.ethereum.router && !approvedTycho ? 0n : allowances.get(spender) ?? 0n
+    })
+    account.approve.mockImplementation(async ({ spender, amount }) => {
+      allowances.set(spender, amount)
+      return { hash: hash(allowances.size), fee: 10n }
+    })
+    return { api, account }
+  }
+
+  it.each([
+    [CHAINS.ethereum.router, JIT_ROUTER, 191_000n],
+    [JIT_ROUTER, CHAINS.ethereum.router, undefined]
+  ])('in JIT router mode, approves once when the requote switches from %s to %s', async (first, second, gasLimit) => {
+    const { api, account } = switchingRouters([first, second])
+    const result = await api.swidge(options)
+    expect(account.approve.mock.calls.map(([request]) => request.spender)).toEqual([first, second])
+    expect(result.transactions.map(tx => tx.type)).toEqual(['approval', 'approval', 'source'])
+    expect(result.fees[0]).toMatchObject({ type: 'network', amount: 120n })
+    const sent = account.sendTransaction.mock.calls[0][0]
+    expect(sent.to).toBe(second)
+    expect(sent.gasLimit).toBe(gasLimit)
+  })
+
+  it('stops when the requote switches routers a second time and still lacks allowance', async () => {
+    const { api, account } = switchingRouters([CHAINS.ethereum.router, JIT_ROUTER, CHAINS.ethereum.router], { approvedTycho: false })
+    await expect(api.swidge(options)).rejects.toMatchObject({
+      stage: 'quote refresh', transactions: [{ type: 'approval' }, { type: 'approval' }],
+      cause: { reason: 'ALLOWANCE_INSUFFICIENT' }
+    })
+    expect(account.sendTransaction).not.toHaveBeenCalled()
+  })
+
+  it('stops when the requote names the router it just approved and its allowance is still short', async () => {
+    const { api, account } = switchingRouters([CHAINS.ethereum.router], { approvedTycho: false })
+    await expect(api.swidge(options)).rejects.toMatchObject({
+      stage: 'quote refresh', transactions: [{ type: 'approval' }], cause: { reason: 'ALLOWANCE_INSUFFICIENT' }
+    })
+    expect(account.sendTransaction).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['a self-hosted Ethereum Fynd in JIT router mode', 1, { jitRouter: true, selfHostedUrl: 'http://localhost:3000' }, 'true'],
+    ['a self-hosted Ethereum Fynd in vanilla mode', 1, { selfHostedUrl: 'http://localhost:3000' }, undefined],
+    ['a self-hosted Base Fynd, which has no FyndJITRouter', 8453, { jitRouter: true, selfHostedUrl: 'http://localhost:3000' }, undefined],
+    ['the hosted API, whose gateway sets it per API key', 1, { jitRouter: true }, undefined]
+  ])('sends x-jit-router %s', async (_name, chainId, config, header) => {
+    const { api, account, fetchMock } = harness({ chainId, config })
+    await api.swidge(options)
+    expect(fetchMock.mock.calls.map(([, request]) => request.headers['x-jit-router'])).toEqual(fetchMock.mock.calls.map(() => header))
+    // Tycho router swaps keep WDK's own gas limit, in either mode and on every chain.
     expect(Object.keys(account.sendTransaction.mock.calls[0][0])).toEqual(['to', 'value', 'data'])
   })
 

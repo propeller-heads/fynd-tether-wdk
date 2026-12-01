@@ -29,7 +29,19 @@ Matches the [hosted API's chain list](https://github.com/propeller-heads/fynd/bl
 
 ## Settlement through the Tycho router
 
-Swaps built from Fynd quotes must settle through the Tycho router for their chain, with its fees intact, as the [Fynd License](https://github.com/propeller-heads/fynd/blob/main/LICENSE.md) requires. This module only sends swaps to that router and rejects calldata for any other destination.
+Swaps built from Fynd quotes must settle through the Tycho router for their chain, with its fees intact, as the [Fynd License](https://github.com/propeller-heads/fynd/blob/main/LICENSE.md) requires. By default, this module accepts only the chain's pinned Tycho router. With `jitRouter: true`, it also accepts the Fynd InBlock router on Ethereum. It approves and sends to the validated quote's `transaction.to`, never `/info`'s `to_address`, and rejects any other destination.
+
+### Fynd InBlock on Ethereum
+
+Set `jitRouter: true` to opt into [Fynd InBlock](https://github.com/propeller-heads/fynd/blob/main/docs/get-started/fynd-in-block-solver.md) on Ethereum (chain ID 1). Leave it out or set it to `false` for vanilla, Tycho-only mode. The option is ignored on other chains.
+
+In JIT mode, a quote can target either the Tycho router or `FyndJITRouter` (`0x7e67f82476bb4bd4c5078F63e5a588dFD9CDD91E`). FyndJITRouter takes the same calldata and settles through Tycho. If a block builder stored a better route for the swap in the same block, that route runs; otherwise the quoted route runs as sent. A successful swap pays at least `toTokenAmountMin`. A token approved for one router needs a separate approval for the other.
+
+**Hosted API:** ask the [Fynd team](https://t.me/tanay_j) to enroll your API key in InBlock. The gateway selects JIT per key and replaces caller-supplied `x-jit-router` headers; there is no per-request router switch. `jitRouter: true` permits JIT quotes locally but cannot enroll a key. Vanilla mode rejects a JIT-targeted quote with `UNSUPPORTED_ROUTER`; use a non-enrolled key for vanilla mode. Even an enrolled key can get Tycho quotes for small trades where extra gas outweighs the likely improvement.
+
+**Self-hosted Fynd:** configure `JIT_ROUTER_ADDRESS` on the server. In Ethereum JIT mode the module sends `x-jit-router: true`; vanilla mode omits it. Without the server setting, Fynd still returns Tycho quotes.
+
+FyndJITRouter adds about 28k gas over a direct Tycho call when the quoted route runs and about 68k when a builder replaces it. For JIT-targeted execution, the module sets the gas limit to a fresh RPC estimate of the signed transaction plus **41,000 gas**. Unused headroom is not charged. It does not inflate the reported expected network fee; a replacement can consume the headroom and cost more than that estimate. An out-of-gas replacement reverts the whole swap rather than falling back to the quoted route.
 
 ## Install
 
@@ -49,6 +61,7 @@ cp .env.example .env
 | `apiKey` | none | Raw `Authorization` value for the hosted API, without `Bearer`. |
 | `baseUrl` | `https://fynd-api.propellerheads.xyz` | Hosted API, or your proxy in front of it. Requests go to `{baseUrl}/v1/{slug}`. |
 | `selfHostedUrl` | none | Your own Fynd server. Requests go to `{selfHostedUrl}/v1`. Cannot be combined with `apiKey` or `baseUrl`. |
+| `jitRouter` | `false` | Opt into FyndJITRouter on Ethereum; ignored on other chains. Hosted use also needs an enrolled API key; see [InBlock](#fynd-inblock-on-ethereum). |
 | `quoteSender` | none | Nonzero address for quotes without an account. The account address takes precedence. |
 | `deadlineSeconds` | `120` | How long a signed swap stays valid. The router rejects it after that. |
 | `timeoutMs` | `10000` | Per request, including response bodies and the whole token list. |
@@ -63,7 +76,7 @@ Configure WDK and the module for the same chain; the module cannot check the acc
 
 ### Self-hosted Fynd
 
-Run Fynd yourself with the [self-host quickstart](https://github.com/propeller-heads/fynd/tree/main/docs/get-started/quickstart), then set `selfHostedUrl` and leave out `apiKey`. One Fynd server serves one chain; it needs its own RPC node and a Tycho API key, and running it is subject to the Fynd License. Its router must match the pinned router for the chain, or every quote is rejected.
+Run Fynd yourself with the [self-host quickstart](https://github.com/propeller-heads/fynd/tree/main/docs/get-started/quickstart), then set `selfHostedUrl` and leave out `apiKey`. One Fynd server serves one chain; it needs its own RPC node and a Tycho API key, and running it is subject to the Fynd License. Its underlying Tycho router must match the pinned router for the chain, or every quote is rejected. For Ethereum JIT mode, also configure `JIT_ROUTER_ADDRESS` as described above.
 
 ## Use
 
@@ -88,7 +101,9 @@ const fynd = process.env.FYND_SELF_HOSTED_URL
 const provider = new JsonRpcProvider(required('RPC_URL'), chainId, { staticNetwork: true, cacheTimeout: -1 })
 const wdk = new WDK(required('WDK_SEED_PHRASE'))
   .registerWallet(walletName, WalletManagerEvm, { provider, chainId })
-  .registerProtocol(walletName, 'fynd', FyndSwidgeProtocol, { chainId, ...fynd })
+  .registerProtocol(walletName, 'fynd', FyndSwidgeProtocol, {
+    chainId, ...fynd, jitRouter: process.env.FYND_JIT_ROUTER === 'true'
+  })
 
 try {
   const account = await wdk.getAccount(walletName, 0)
@@ -165,11 +180,11 @@ Token discovery uses Fynd's experimental `/tokens` endpoint. A changed block or 
 
 Same-chain swaps have no bridge fee, and the legacy `bridge`/`quoteBridge` helpers are unsupported. WDK's legacy `swap` helpers add both fees into one number in different tokens, so use Swidge's itemized fees. Positive slippage can increase the settled router fee.
 
-`networkFeeComplete` is true only with an account, no pending approval and a successful WDK estimate on Ethereum, BNB Smart Chain or Polygon. On Base, Arbitrum, Unichain and Robinhood Chain the estimate misses the L1 data fee. Without a WDK estimate, Fynd's gas × gas price is an indicative fallback; an omitted network fee means unknown cost, not zero.
+`networkFeeComplete` is true only with an account, no pending approval and a successful WDK estimate on Ethereum, BNB Smart Chain or Polygon. On Base, Arbitrum, Unichain and Robinhood Chain the estimate misses the L1 data fee. For JIT swaps, it covers the quoted route, not a builder's replacement; the extra gas limit is headroom, not a guaranteed maximum fee. WDK's separate `transactionMaxFee` checks the padded transaction's maximum cost. Without a WDK estimate, Fynd's gas × gas price is an indicative fallback; an omitted network fee means unknown cost, not zero.
 
 Caps apply only to execution. The protocol cap compares the router fee with gross output. The network cap needs a complete estimate as above; it compares cost with the native input or an input-to-native valuation quote, and otherwise rejects before any write. Per-call caps override constructor values; `undefined` inherits, and zero remains active.
 
-Execution skips sufficient allowance, otherwise approves the exact input, resetting nonzero insufficient Ethereum USDT allowance first. It confirms approvals before requoting. **A later quote, cap, minimum or slippage failure can leave approvals active and gas spent.** Confirmed approval fees are added to the result's network fee.
+Execution approves the validated contract the quote sends to. It skips sufficient allowance, otherwise approves the exact input, resetting nonzero insufficient Ethereum USDT allowance first. It confirms approvals before requoting. In JIT mode, if that requote switches to the other router and needs allowance, the module approves it and requotes once more. Any further allowance shortage, or insufficient allowance for the router just approved, stops with `ALLOWANCE_INSUFFICIENT`. **A later quote, cap, minimum or slippage failure can leave approvals active and gas spent.** Confirmed approval fees are added to the result's network fee.
 
 Persist returned transaction hashes. `FyndExecutionError` exposes `stage`, `transactions`, `submissionUnknown` and `cause`. If submission is unknown, reconcile wallet history before resubmitting.
 
@@ -208,7 +223,7 @@ pnpm test
 pnpm build
 ```
 
-Tests need Anvil 1.7.1 on `PATH` (or `ANVIL_BIN`) and loopback ports. They run fixture contracts, Node and Bare locally. `tests/live-fork.test.js` also runs against the hosted API and Tycho's deployed Ethereum router on a mainnet fork when `FYND_API_KEY` and `ETHEREUM_RPC_URL` are set.
+Tests need Anvil 1.7.1 on `PATH` (or `ANVIL_BIN`) and loopback ports. They run fixture contracts, Node and Bare locally. `tests/live-fork.test.js` also runs against Fynd and Ethereum's deployed routers on a mainnet fork when `ETHEREUM_RPC_URL` and either `FYND_API_KEY` or `FYND_SELF_HOSTED_URL` are set. Set `FYND_JIT_ROUTER=true` to opt into JIT for that test; the API still decides which router a quote targets. Local fixture tests verify the gas-limit override, not builder re-solving.
 
 [Source](https://github.com/propeller-heads/fynd-tether-wdk) · [Fynd support](https://t.me/+B4CNQwv7dgIyYTJl) · [Security reports](SECURITY.md)
 
