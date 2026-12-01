@@ -1,7 +1,7 @@
 // Copyright 2026 PropellerHeads AG
 
 import { describe, expect, it } from 'vitest'
-import { AbiCoder, Interface, MaxUint256, Wallet, ZeroAddress, concat, keccak256, toUtf8Bytes, verifyTypedData } from 'ethers'
+import { AbiCoder, Interface, MaxUint256, TypedDataEncoder, Wallet, ZeroAddress, concat, keccak256, toUtf8Bytes, verifyTypedData } from 'ethers'
 import { CHAINS, clientFeeTypedData, insertSignature, validateTransaction } from '../src/router.js'
 
 // Declare the deployed ABI independently so selector changes cannot alter fixtures.
@@ -66,6 +66,13 @@ describe('router call validation', () => {
     expect(() => validateTransaction(test.quote, test.request, CHAINS.ethereum)).toThrow(/router/)
   })
 
+  it('accepts the FyndJITRouter destination on Ethereum only', () => {
+    const test = fixture('splitSwap')
+    test.quote.transaction.to = '0x7E67F82476BB4BD4C5078F63E5A588DFD9CDD91E'
+    expect(validate(test).to).toBe('0x7e67f82476bb4bd4c5078f63e5a588dfd9cdd91e')
+    expect(() => validateTransaction(test.quote, test.request, CHAINS.base)).toThrow(/router/)
+  })
+
   it('returns only the transaction fields that WDK should sign', () => {
     const test = fixture()
     test.quote.transaction.nonce = 999n
@@ -104,9 +111,12 @@ describe('router call validation', () => {
     expect(() => validate(test)).toThrow(/calldata does not match/)
   })
 
-  it('rejects the router as recipient because that credits a vault balance', () => {
-    const test = fixture('singleSwap', { receiver: CHAINS.ethereum.router })
-    test.request.recipient = CHAINS.ethereum.router
+  it.each([
+    ['the router, which credits a vault balance', CHAINS.ethereum.router],
+    ['FyndJITRouter, which cannot pay out', CHAINS.ethereum.jitRouter]
+  ])('rejects %s as recipient', (_name, recipient) => {
+    const test = fixture('singleSwap', { receiver: recipient })
+    test.request.recipient = recipient
     expect(() => validate(test)).toThrow(/recipient/)
   })
 
@@ -217,6 +227,15 @@ describe('client-fee signing', () => {
     const digest = keccak256(concat(['0x1901', domainSeparator, structHash]))
     const signature = wallet.signingKey.sign(digest).serialized
     expect(verifyTypedData(typed.domain, typed.types, typed.message, signature)).toBe(wallet.address)
+  })
+
+  it('signs a FyndJITRouter swap under the domain separator FyndJITRouter verifies', () => {
+    const test = unsigned('sequentialSwap')
+    test.quote.transaction.to = CHAINS.ethereum.jitRouter
+    const typed = clientFeeTypedData(validate(test, clientFee), CHAINS.ethereum)
+    // FyndJITRouter.ROUTER_DOMAIN_SEPARATOR() on Ethereum, read at block 26536717.
+    expect(TypedDataEncoder.hashDomain(typed.domain))
+      .toBe('0xc2f21a2d42edc3ef7534e37e982274b3f7beab5655f3519c87dea30bc8b70d02')
   })
 
   it('writes a wallet signature over the placeholder and keeps the watermark', async () => {

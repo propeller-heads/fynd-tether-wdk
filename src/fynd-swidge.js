@@ -176,7 +176,7 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
       for (const approvalAmount of prepared.approvals) {
         stage = approvalAmount === 0n ? 'allowance reset' : 'approval'
         submissionUnknown = true
-        const submitted = await account.approve({ token: prepared.request.tokenIn, spender: this.#chain.router, amount: approvalAmount })
+        const submitted = await account.approve({ token: prepared.request.tokenIn, spender: prepared.transaction.to, amount: approvalAmount })
         // Record the hash before fee parsing or receipt lookup can fail.
         if (!isHexString(submitted.hash, 32)) throw new ValueError('WDK returned an invalid approval hash.')
         transactions.push({ hash: submitted.hash, chain: this.#chain.id, type: 'approval' })
@@ -309,7 +309,8 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
       const signature = await this.#account.signTypedData(clientFeeTypedData(transaction, this.#chain))
       transaction = insertSignature(transaction, quote.signatureOffset, signature)
     }
-    const approvals = await this.#approvalAmounts(request.tokenIn, request.amountIn)
+    // Approve the contract the quote sends to: on Ethereum, Fynd may choose FyndJITRouter.
+    const approvals = await this.#approvalAmounts(request.tokenIn, request.amountIn, transaction.to)
     const network = await this.#networkEstimate(quote, transaction, request.tokenIn, approvals)
     return { quote, request, transaction, approvals, network }
   }
@@ -350,10 +351,10 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
     }
   }
 
-  /** @param {string} tokenIn @param {bigint} amountIn */
-  async #approvalAmounts (tokenIn, amountIn) {
+  /** @param {string} tokenIn @param {bigint} amountIn @param {string} spender */
+  async #approvalAmounts (tokenIn, amountIn, spender) {
     if (tokenIn === NATIVE || !this.#account) return []
-    const allowance = amount(await this.#account.getAllowance(tokenIn, this.#chain.router), 'allowance', true)
+    const allowance = amount(await this.#account.getAllowance(tokenIn, spender), 'allowance', true)
     if (allowance >= amountIn) return []
     return this.#chain.id === 1 && tokenIn === USDT && allowance > 0n ? [0n, amountIn] : [amountIn]
   }
@@ -373,7 +374,7 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
     let total = 0n
     let complete = COMPLETE_FEE_ESTIMATE_CHAINS.has(this.#chain.id) && approvals.length === 0
     for (const approval of approvals) {
-      const data = ERC20.encodeFunctionData('approve', [this.#chain.router, approval])
+      const data = ERC20.encodeFunctionData('approve', [transaction.to, approval])
       try {
         total += amount((await account.quoteSendTransaction({ to: tokenIn, value: 0n, data })).fee, 'approval estimate')
       } catch {

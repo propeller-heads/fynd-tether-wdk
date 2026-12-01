@@ -35,7 +35,7 @@ function harness ({ chainId = 1, allowance = AMOUNT, config = {}, mode = 'full' 
   const state = {
     allowance, encodedQuotes: 0, valuationQuotes: 0,
     grossOutput: 20000n, routerFee: 20n, minimum: 19881n, valuation: AMOUNT,
-    quotePatch: {}, infoPatch: {}, networkFee: 100n, ignoreClientFee: false, omitOffset: false,
+    quotePatch: {}, infoPatch: {}, destination: chain.router, networkFee: 100n, ignoreClientFee: false, omitOffset: false,
     tokens: [{ address: WETH, symbol: 'WETH', decimals: 18, quality: 100, tax: 0 }]
   }
   const approvals = new Map()
@@ -85,7 +85,7 @@ function harness ({ chainId = 1, allowance = AMOUNT, config = {}, mode = 'full' 
         '0x1234'
       ])
       quote.transaction = {
-        to: chain.router, value: order.token_in === ZeroAddress ? order.amount : '0',
+        to: state.destination, value: order.token_in === ZeroAddress ? order.amount : '0',
         data: data.replace(marker.slice(2), PLACEHOLDER.slice(2)),
         ...(fee && !state.omitOffset ? { client_fee_signature_offset: (data.indexOf(marker.slice(2)) - 2) / 2 } : {})
       }
@@ -278,6 +278,19 @@ describe('allowances, fresh execution and partial progress', () => {
     ])
     expect(result.fees[0].amount).toBe(110n)
     expect(Object.keys(account.sendTransaction.mock.calls[0][0])).toEqual(['to', 'value', 'data'])
+  })
+
+  it('approves and sends to FyndJITRouter when the Ethereum quote targets it, signing for the Tycho router', async () => {
+    const jitRouter = '0x7e67f82476bb4bd4c5078f63e5a588dfd9cdd91e'
+    const { api, account, state } = harness({ allowance: 0n })
+    state.destination = jitRouter
+    await expect(api.quoteSwidge(options)).resolves.toMatchObject({ toTokenAmountMin: 19881n })
+    const estimate = account.quoteSendTransaction.mock.calls[0][0]
+    expect(new Interface(['function approve(address,uint256)']).decodeFunctionData('approve', estimate.data)[0].toLowerCase()).toBe(jitRouter)
+    await api.swidge(options)
+    expect(account.approve).toHaveBeenCalledExactlyOnceWith({ token: WETH, spender: jitRouter, amount: AMOUNT })
+    expect(account.sendTransaction.mock.calls[0][0].to).toBe(jitRouter)
+    expect(account.signTypedData.mock.calls[0][0].domain.verifyingContract).toBe('0xe41c726421007e133a59365432fe886a73b45126')
   })
 
   it('resets nonzero insufficient Ethereum USDT allowance before exact approval', async () => {

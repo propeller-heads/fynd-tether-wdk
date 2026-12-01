@@ -29,7 +29,15 @@ Matches the [hosted API's chain list](https://github.com/propeller-heads/fynd/bl
 
 ## Settlement through the Tycho router
 
-Swaps built from Fynd quotes must settle through the Tycho router for their chain, with its fees intact, as the [Fynd License](https://github.com/propeller-heads/fynd/blob/main/LICENSE.md) requires. This module only sends swaps to that router and rejects calldata for any other destination.
+Swaps built from Fynd quotes must settle through the Tycho router for their chain, with its fees intact, as the [Fynd License](https://github.com/propeller-heads/fynd/blob/main/LICENSE.md) requires. This module sends each swap to the quote's `transaction.to` only when that is the chain's Tycho router or, on Ethereum, the Fynd InBlock router in front of it. It rejects calldata for any other destination.
+
+### Fynd InBlock on Ethereum
+
+On Ethereum, the module uses [Fynd InBlock](https://github.com/propeller-heads/fynd/blob/main/docs/get-started/fynd-in-block-solver.md) whenever Fynd's quote targets its router, `FyndJITRouter` (`0x7e67f82476bb4bd4c5078F63e5a588dFD9CDD91E`). It then approves that contract and sends the swap there. FyndJITRouter takes the same calldata and settles through the Tycho router. If a block builder stored a better route for the swap in the same block, that route runs; otherwise the quoted route runs as sent. Either way the recipient gets at least `toTokenAmountMin`.
+
+Fynd chooses the router for each quote. The hosted API sends quotes to FyndJITRouter for API keys that the [Fynd team](https://t.me/tanay_j) enrolled, and can keep a small trade on the Tycho router when the extra gas would likely cost more than a better route gains. A self-hosted Fynd uses the Tycho router unless its operator configures FyndJITRouter. A token approved for one router needs a new approval for the other.
+
+FyndJITRouter adds about 28k gas when the quoted route runs and about 68k gas when a builder replaces it.
 
 ## Install
 
@@ -165,11 +173,11 @@ Token discovery uses Fynd's experimental `/tokens` endpoint. A changed block or 
 
 Same-chain swaps have no bridge fee, and the legacy `bridge`/`quoteBridge` helpers are unsupported. WDK's legacy `swap` helpers add both fees into one number in different tokens, so use Swidge's itemized fees. Positive slippage can increase the settled router fee.
 
-`networkFeeComplete` is true only with an account, no pending approval and a successful WDK estimate on Ethereum, BNB Smart Chain or Polygon. On Base, Arbitrum, Unichain and Robinhood Chain the estimate misses the L1 data fee. Without a WDK estimate, Fynd's gas × gas price is an indicative fallback; an omitted network fee means unknown cost, not zero.
+`networkFeeComplete` is true only with an account, no pending approval and a successful WDK estimate on Ethereum, BNB Smart Chain or Polygon. On Base, Arbitrum, Unichain and Robinhood Chain the estimate misses the L1 data fee. On Ethereum, a swap that a builder improves through FyndJITRouter uses about 40k more gas than estimated. Without a WDK estimate, Fynd's gas × gas price is an indicative fallback; an omitted network fee means unknown cost, not zero.
 
 Caps apply only to execution. The protocol cap compares the router fee with gross output. The network cap needs a complete estimate as above; it compares cost with the native input or an input-to-native valuation quote, and otherwise rejects before any write. Per-call caps override constructor values; `undefined` inherits, and zero remains active.
 
-Execution skips sufficient allowance, otherwise approves the exact input, resetting nonzero insufficient Ethereum USDT allowance first. It confirms approvals before requoting. **A later quote, cap, minimum or slippage failure can leave approvals active and gas spent.** Confirmed approval fees are added to the result's network fee.
+Execution approves the contract the quote sends to. It skips sufficient allowance, otherwise approves the exact input, resetting nonzero insufficient Ethereum USDT allowance first. It confirms approvals before requoting. **A later quote, cap, minimum or slippage failure can leave approvals active and gas spent.** So can a requote that targets the other Ethereum router, which stops with `ALLOWANCE_INSUFFICIENT`. Confirmed approval fees are added to the result's network fee.
 
 Persist returned transaction hashes. `FyndExecutionError` exposes `stage`, `transactions`, `submissionUnknown` and `cause`. If submission is unknown, reconcile wallet history before resubmitting.
 
