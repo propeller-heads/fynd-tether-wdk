@@ -19,16 +19,16 @@ import { token } from './amounts.js'
 /** @typedef {(typeof CHAINS)[keyof typeof CHAINS]} Chain */
 /** @typedef {{ receiver: string, deadline: bigint }} ClientFee */
 
-// Addresses: tycho-execution 0.423.0, config/router_addresses.json.
+// Addresses: tycho-execution 0.540.1, config/router_addresses.json.
 // Source and upgrades: docs/compatibility.md#router-contract.
 export const CHAINS = Object.freeze({
-  ethereum: Object.freeze({ id: 1, name: 'Ethereum', router: '0x1644d2477f809cc2c71bccfd6dc9497e3f83210d', nativeSymbol: 'ETH' }),
-  base: Object.freeze({ id: 8453, name: 'Base', router: '0xaba5b53b03eafad1c5fc8bd5fc765fc85bb3de67', nativeSymbol: 'ETH' }),
-  arbitrum: Object.freeze({ id: 42161, name: 'Arbitrum', router: '0x924f147c50ea59f5180a26031a8b65b2aa1e81cd', nativeSymbol: 'ETH' }),
-  bsc: Object.freeze({ id: 56, name: 'BNB Smart Chain', router: '0x7f3d12bbafb8955e51b3ab9588b34c8ad95bda4e', nativeSymbol: 'BNB' }),
-  polygon: Object.freeze({ id: 137, name: 'Polygon', router: '0xbd4e6011f03355c2a377fd9af939322a7d0a1bc1', nativeSymbol: 'POL' }),
-  unichain: Object.freeze({ id: 130, name: 'Unichain', router: '0xcba5574597ad00ea250fd106dab4fc7461949635', nativeSymbol: 'ETH' }),
-  robinhood: Object.freeze({ id: 4663, name: 'Robinhood Chain', router: '0x09215a470bd585e59eb3f4b612fbd2678131ff9e', nativeSymbol: 'ETH' })
+  ethereum: Object.freeze({ id: 1, name: 'Ethereum', router: '0xe41c726421007e133a59365432fe886a73b45126', nativeSymbol: 'ETH' }),
+  base: Object.freeze({ id: 8453, name: 'Base', router: '0xd374c00614f95492d816b5957e3797ce3f0c445c', nativeSymbol: 'ETH' }),
+  arbitrum: Object.freeze({ id: 42161, name: 'Arbitrum', router: '0x1b82e8c16ce8e17535c9b6b8ad107f61b0b192b5', nativeSymbol: 'ETH' }),
+  bsc: Object.freeze({ id: 56, name: 'BNB Smart Chain', router: '0xee7ece626064bda1c6afdb8a281afe44eabd3242', nativeSymbol: 'BNB' }),
+  polygon: Object.freeze({ id: 137, name: 'Polygon', router: '0x4db0b661dc706f7e09e54273028b22f61f8f94c2', nativeSymbol: 'POL' }),
+  unichain: Object.freeze({ id: 130, name: 'Unichain', router: '0x556dff14e4a42259ebce4fa087323c1047e9a55a', nativeSymbol: 'ETH' }),
+  robinhood: Object.freeze({ id: 4663, name: 'Robinhood Chain', router: '0x6f460540b03651d2ad0ec28f777e4a0480a756a5', nativeSymbol: 'ETH' })
 })
 
 const ROUTER_NATIVE = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
