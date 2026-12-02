@@ -30,7 +30,7 @@ WDK's legacy scalar fee adds unlike token denominations. Use Swidge's itemized f
 
 ## Router contract
 
-Addresses and ABI follow `tycho-execution 0.423.0`: [deployments](https://github.com/propeller-heads/tycho/blob/8be328bfc02c6f46cf39f60ef8b31cbb5d1b0d39/crates/tycho-execution/config/router_addresses.json), [TychoRouterV3](https://github.com/propeller-heads/tycho/blob/8be328bfc02c6f46cf39f60ef8b31cbb5d1b0d39/crates/tycho-execution/contracts/src/TychoRouterV3.sol). The seven addresses matched the [router registry](https://raw.githubusercontent.com/propeller-heads/tycho/main/crates/tycho-execution/config/deployment_registry.json) on October 13, 2026.
+Addresses and ABI follow `tycho-execution 0.540.1`: [deployments](https://github.com/propeller-heads/tycho/blob/9accd1b26a9e40b86fe079ed97be870612ac9328/crates/tycho-execution/config/router_addresses.json), [TychoRouterV3](https://github.com/propeller-heads/tycho/blob/9accd1b26a9e40b86fe079ed97be870612ac9328/crates/tycho-execution/contracts/src/TychoRouterV3.sol). The seven addresses match the [router registry](https://raw.githubusercontent.com/propeller-heads/tycho/main/crates/tycho-execution/config/deployment_registry.json) of November 23, 2026, which records an emergency redeployment on every chain on November 16, 2026 to fix a vulnerability in the router's vault accounting. The redeployed router keeps the `singleSwap`, `sequentialSwap` and `splitSwap` signatures, the `ClientFee` type and the EIP-712 domain of `tycho-execution 0.423.0`, which the module pinned before. On December 2, 2026, each pinned router's `eip712Domain()` and `CLIENT_FEE_TYPEHASH()` matched what the module signs.
 
 Approvals target the pinned router. Validation checks the outer call arguments and rejects unknown selectors; nested routes depend on Fynd and the router's executors.
 
@@ -38,7 +38,7 @@ The router enforces a deadline only when the client-fee receiver is nonzero (`_v
 
 Quotes are never signed or sent, so they request no client-fee parameters and accept any zero-fee parameters Fynd chooses.
 
-`tests/live-fork.test.js` checked this on October 13, 2026 against the deployed Ethereum router, with both the hosted API (Fynd 0.111.1) and a self-hosted Fynd 0.108.0: the on-chain EIP-712 domain and `CLIENT_FEE_TYPEHASH` match, a signed swap settles, and the router rejects it after the deadline or with a changed signature.
+`tests/live-fork.test.js` checked this on October 13, 2026 against the Ethereum router deployed then, with both the hosted API (Fynd 0.111.1) and a self-hosted Fynd 0.108.0: the on-chain EIP-712 domain and `CLIENT_FEE_TYPEHASH` match, a signed swap settles, and the router rejects it after the deadline or with a changed signature. It has not run against the redeployed router yet.
 
 ## Hosted and self-hosted Fynd
 
