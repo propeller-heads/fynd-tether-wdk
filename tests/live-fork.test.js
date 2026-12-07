@@ -8,6 +8,8 @@
 // keep only recent state and load-balanced ones can lag a block; set <CHAIN>_FORK_BLOCK_NUMBER with an
 // archive RPC to pin one. Fynd still quotes live state, so quotes are not reproducible and swaps allow
 // 5% slippage for price drift. No real funds move.
+// Set FYND_JIT_ROUTER=true to opt the Ethereum run into FyndJITRouter (the hosted API also needs an
+// enrolled key); Fynd still decides which router each quote targets.
 // Record the block and Fynd version of each verified run in docs/compatibility.md.
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -21,6 +23,7 @@ import { CHAINS, clientFeeTypedData } from '../src/router.js'
 
 const apiKey = process.env.FYND_API_KEY
 const selfHostedUrl = process.env.FYND_SELF_HOSTED_URL
+const jitRouter = process.env.FYND_JIT_ROUTER === 'true'
 // Native input and a stablecoin output per chain; amounts are native base units worth a few dollars.
 // `hardfork` overrides Anvil's spec where it lags the live chain: Anvil forks Base as Jovian, which
 // lacks CLZ (EIP-7939), so Ekubo v3 routes revert on the fork while executing on Base. `arbSys` marks
@@ -50,6 +53,7 @@ const routerAbi = new Interface([
   'function sequentialSwap(uint256,address,address,uint256,uint256,address,(uint32,address,uint256,uint256,bytes) clientFeeParams,bytes)',
   'function splitSwap(uint256,address,address,uint256,uint256,uint256,address,(uint32,address,uint256,uint256,bytes) clientFeeParams,bytes)'
 ])
+const jitRouterAbi = ['function ROUTER() view returns (address)', 'function ROUTER_DOMAIN_SEPARATOR() view returns (bytes32)']
 
 // The innermost reverting call of a callTracer trace, so a failed settlement says where it broke.
 function revertPoint (frame) {
@@ -95,7 +99,7 @@ for (const [slug, { toToken, symbol, amount, pinnedBlock, hardfork, arbSys }] of
       const mnemonic = /** @type {import('ethers').Mnemonic} */ (Wallet.createRandom().mnemonic).phrase
       wdk = new WDK(mnemonic)
         .registerWallet(slug, WalletManagerEvm, { provider, chainId: chain.id })
-        .registerProtocol(slug, 'fynd', FyndSwidgeProtocol, { chainId: chain.id, ...(selfHostedUrl ? { selfHostedUrl } : { apiKey }) })
+        .registerProtocol(slug, 'fynd', FyndSwidgeProtocol, { chainId: chain.id, jitRouter, ...(selfHostedUrl ? { selfHostedUrl } : { apiKey }) })
       account = await wdk.getAccount(slug, 0)
       sender = (await account.getAddress()).toLowerCase()
       await provider.send('anvil_setBalance', [sender, toBeHex(amount * 1000n)])
@@ -120,15 +124,23 @@ for (const [slug, { toToken, symbol, amount, pinnedBlock, hardfork, arbSys }] of
       expect({ name, version, chainId, verifyingContract: verifyingContract.toLowerCase() })
         .toEqual({ ...typed.domain, chainId: BigInt(chain.id) })
       expect(await router.CLIENT_FEE_TYPEHASH()).toBe(id(TypedDataEncoder.from(typed.types).encodeType('ClientFee')))
+      if (jitRouter && 'jitRouter' in chain) {
+        // FyndJITRouter forwards to the pinned router and checks client fees under its domain.
+        const jit = new Contract(chain.jitRouter, jitRouterAbi, provider)
+        expect((await jit.ROUTER()).toLowerCase()).toBe(chain.router)
+        expect(await jit.ROUTER_DOMAIN_SEPARATOR()).toBe(TypedDataEncoder.hashDomain(typed.domain))
+      }
     }, 120000)
 
-    it(`settles a signed ${chain.nativeSymbol} to ${symbol} swap through the deployed router`, async () => {
+    it(`settles a signed ${chain.nativeSymbol} to ${symbol} swap through the router Fynd chose`, async () => {
       const output = new Contract(toToken, ['function balanceOf(address) view returns (uint256)'], provider)
       const before = await output.balanceOf(sender)
       const { result, submitted } = await signedSwap()
       const receipt = await account.waitForTransaction(result.hash, { target: 'confirmed', timeout: 60000 })
       const trace = receipt.success ? undefined : await provider.send('debug_traceTransaction', [result.hash, { tracer: 'callTracer' }])
       expect(receipt.success, trace && `reverted at ${revertPoint(trace)}`).toBe(true)
+      const routers = jitRouter && 'jitRouter' in chain ? [chain.router, chain.jitRouter] : [chain.router]
+      expect(routers).toContain(submitted.to?.toLowerCase())
       const fee = routerAbi.parseTransaction(submitted).args.clientFeeParams
       expect([fee[0], fee[1].toLowerCase(), fee[2]]).toEqual([0n, sender, 0n])
       expect(await output.balanceOf(sender) - before).toBeGreaterThanOrEqual(result.toTokenAmountMin)

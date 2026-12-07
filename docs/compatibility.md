@@ -22,7 +22,13 @@ Strict TypeScript `WDK.registerWallet(..., WalletManagerEvm, ...)` still fails o
 
 From an RPC URL string, WDK beta.21 builds `new JsonRpcProvider(url, network, { staticNetwork: true })`, which keeps ethers' 250 ms response cache. Two transactions sent from one account within that window read the same pending nonce, and the second fails or replaces the first. Integrators should pass a provider with `cacheTimeout: -1`. This is a WDK issue, not specific to this module.
 
-WDK has no public `quoteApprove`. The module passes no gas overrides to `approve` or `sendTransaction`; the account's provider sets gas and the transaction chain ID. Configure WDK and Fynd for the same chain; module configuration does not verify the provider's network.
+WDK has no public `quoteApprove`. Approval estimates use `quoteSendTransaction` with ERC-20 approval calldata. Tycho swaps keep WDK's gas limit. Only Ethereum swaps sent to FyndJITRouter override `gasLimit`: a fresh RPC estimate of the signed calldata plus 41,000 gas, as recommended by Fynd for re-solving. Expected network fees are estimated without that padding; unused gas is not charged, but a replacement can cost more than the estimate. JIT-targeted estimates are therefore reported as incomplete, and execution refuses `maxNetworkFeeBps` for them with `FEE_ESTIMATE_UNAVAILABLE`. WDK's `transactionMaxFee` still checks the padded transaction's maximum cost.
+
+**WDK integration dependency:** EVM beta.21 exposes `gasLimit` on transactions, but its public `quoteSendTransaction` returns only a fee, not gas units. To avoid adding another provider configuration, JIT execution reads the account's protected `_provider` and calls `estimateGas` with the sender and signed transaction. When a validated quote targets FyndJITRouter, execution checks for an `estimateGas`-capable provider before any approval and otherwise stops with `FEE_ESTIMATE_UNAVAILABLE`. If a requote after a Tycho approval switches to FyndJITRouter, the same check stops execution at the requote, before a second approval. This is not a stable public WDK interface; Tether accepts it until WDK has a public gas estimate. The real-WDK fixture test checks that the override reaches the signed transaction.
+
+JIT execution needs an EOA that honors `sendTransaction`'s `gasLimit`. ERC-4337 accounts do not: their bundler estimates user-operation gas. Execution already requires `getDelegation`, which `@tetherto/wdk-wallet-evm-erc-4337` accounts lack, so `swidge` rejects them before any request.
+
+The account's provider sets the transaction chain ID. Configure WDK and Fynd for the same chain; module configuration does not verify the provider's network.
 
 ## Errors and legacy helpers
 
@@ -30,7 +36,9 @@ The module throws WDK's `ValueError`, `InvalidTokenError`, `AccountRequiredError
 
 RPC failures from account reads become `ProviderError`: ethers `NETWORK_ERROR`, `SERVER_ERROR` and `TIMEOUT`, socket errors such as `ECONNREFUSED` and `ENOTFOUND` that ethers passes through, and JSON-RPC errors such as rate limits (`INTERNAL_SERVER_ERROR`). ethers files every `eth_call` JSON-RPC error as `CALL_EXCEPTION`, so an allowance call becomes `InvalidTokenError` only when it carries revert data or a revert message, or returns undecodable data. Only simulation failures (`CALL_EXCEPTION`, `INSUFFICIENT_FUNDS`) fall back to Fynd's gas estimate; a rate-limited gas estimate is also a `CALL_EXCEPTION`, so it falls back too, with the fee marked incomplete. Other errors pass through unchanged.
 
-`reason` values come from `ProviderErrorReason` and `SwidgeErrorReason`, plus five Swidge reasons WDK does not define yet: `NO_ROUTE_FOUND`, `INSUFFICIENT_LIQUIDITY`, `FEE_ESTIMATE_UNAVAILABLE`, `APPROVAL_FAILED` and `EXECUTION_IN_PROGRESS`. They are proposed for `SwidgeErrorReason`.
+`reason` values come from `ProviderErrorReason` and `SwidgeErrorReason`, plus six Swidge reasons WDK does not define yet: `NO_ROUTE_FOUND`, `INSUFFICIENT_LIQUIDITY`, `UNSUPPORTED_ROUTER`, `FEE_ESTIMATE_UNAVAILABLE`, `APPROVAL_FAILED` and `EXECUTION_IN_PROGRESS`. They are proposed for `SwidgeErrorReason`.
+
+`getSupportedTokens` throws only `ProviderError`, as `ISwidgeProtocol` declares: a chain hint naming another chain returns `[]`, and an unlisted `fromToken` excludes nothing.
 
 WDK's legacy scalar fee adds unlike token denominations. Use Swidge's itemized fees. See [fees and failures](../README.md#fees-and-failures).
 
@@ -42,15 +50,19 @@ On the same day, hosted Fynd's `/info` reported the pinned chain ID and router o
 
 Tycho can replace a router again. When it does, the module rejects every quote until a release updates the pins, because `/info` reports a router that differs from the pinned one.
 
-Approvals target the pinned router. Validation checks the outer call arguments and rejects unknown selectors; nested routes depend on Fynd and the router's executors.
+On Ethereum, `jitRouter: true` also permits quotes targeting [FyndJITRouter](https://github.com/propeller-heads/fynd/blob/main/docs/get-started/fynd-in-block-solver.md#contract-addresses) (`0x7e67f82476bb4bd4c5078F63e5a588dFD9CDD91E`, an ERC-1967 proxy). Vanilla mode is the default and accepts only Tycho. The option is ignored on other chains. FyndJITRouter has TychoRouterV3's `singleSwap`, `sequentialSwap` and `splitSwap` signatures, takes the same calldata and settles through the router. It checks client-fee signatures under the router's EIP-712 domain (`ROUTER_DOMAIN_SEPARATOR`) and rejects expired deadlines like the router; see the [contract implementation](https://github.com/propeller-heads/fynd-inblock-contracts/blob/b916741e009028f84f573fd2dbcfb92b6077edb6/src/FyndJITRouter.sol). On December 1, 2026 (block 26536717), its `ROUTER()` was the pinned Ethereum router and its `ROUTER_DOMAIN_SEPARATOR` equaled the domain the module signs.
 
-The router enforces a deadline only when the client-fee receiver is nonzero (`_verifyClientSignature`). For execution, the module asks Fynd for zero-fee client parameters naming the sender, with a deadline `deadlineSeconds` ahead. Fynd leaves a zeroed 65-byte signature at `transaction.client_fee_signature_offset`. The module checks the decoded parameters, signs the `ClientFee` struct with the account's `signTypedData` (domain `TychoRouter`, version `1`, the chain ID and router address), writes the signature over the placeholder and checks that the calldata decodes with it. With the sender as receiver, the router's fee rates resolve to the same client as the zero-receiver default for an EOA, and the client fee is zero.
+Approvals target the quote's `transaction.to` after validation accepts it: the chain's router, or in Ethereum JIT mode also FyndJITRouter. The module does not read `/info`'s `to_address`. After approvals, a requote can switch to the other router; the module permits one additional approval round and requote, then stops on any further allowance shortage. Validation checks the outer call arguments and rejects unknown selectors; nested routes depend on Fynd and the router's executors.
+
+The router enforces a deadline only when the client-fee receiver is nonzero (`_verifyClientSignature`). For execution, the module asks Fynd for zero-fee client parameters naming the sender, with a deadline `deadlineSeconds` ahead. Fynd leaves a zeroed 65-byte signature at `transaction.client_fee_signature_offset`. The module checks the decoded parameters, signs the `ClientFee` struct with the account's `signTypedData` (domain `TychoRouter`, version `1`, the chain ID and Tycho router address, also for a swap sent to FyndJITRouter), writes the signature over the placeholder and checks that the calldata decodes with it. With the sender as receiver, the router's fee rates resolve to the same client as the zero-receiver default for an EOA, and the client fee is zero.
 
 Quotes are never signed or sent, so they request no client-fee parameters and accept any zero-fee parameters Fynd chooses.
 
 ## Live fork runs
 
 `tests/live-fork.test.js` checks the signing above against each chain's deployed router on an Anvil fork, for every chain whose `<CHAIN>_RPC_URL` is set: the on-chain EIP-712 domain and `CLIENT_FEE_TYPEHASH` match, a signed swap from the native token settles, and the router rejects it after the deadline or with a changed signature. The Ethereum fork is pinned to `ETHEREUM_FORK_BLOCK_NUMBER`, which fixes the router code and state these checks run against. Other chains fork 10 blocks behind their head, because public RPCs keep only recent state. Fynd quotes live state, so a run's quote and route cannot be reproduced. The swap allows 5% slippage for price movement since the fork block, and the Ethereum settlement check can fail once the pinned block is old enough that routes use newer pools; re-pin to a recent block then. Record each run's block and Fynd version (`version` from `/info`) below.
+
+With `FYND_JIT_ROUTER=true` and either an enrolled API key or a self-hosted Fynd with `JIT_ROUTER_ADDRESS`, the Ethereum run also checks FyndJITRouter's `ROUTER()` and `ROUTER_DOMAIN_SEPARATOR` and accepts a swap Fynd sends to it. No JIT run is recorded yet.
 
 Anvil does not reproduce every chain exactly, so a fork can reject a route that executes on the live chain:
 
@@ -81,18 +93,25 @@ Two nine-chain runs on November 27, 2026, with hosted Fynd 0.129.3. Ethereum use
 
 ## Hosted and self-hosted Fynd
 
-The hosted gateway serves each chain at `/v1/{slug}` and needs an API key. A self-hosted Fynd serves one chain at `/v1` without authentication. Both return the same request and response bodies. The module checks `/info` once per instance and rejects a chain ID or router address that differs from the pinned values.
+The hosted gateway serves each chain at `/v1/{slug}` and needs an API key. A self-hosted Fynd serves one chain at `/v1` without authentication. Both return the same request and response bodies. The module checks `/info` once per instance and rejects a chain ID or underlying Tycho `router_address` that differs from the pinned values with `ProviderError` (`INTERNAL_SERVER_ERROR`). Each validated quote's `transaction.to` decides the approval and swap destination, not the metadata.
+
+The hosted gateway clears caller-supplied `X-Jit-Router` and [sets it from the API key's enrollment](https://github.com/propeller-heads/ph-nginx-auth/blob/7632104c3410ad6a891cf3b15b62f036ecb5c182/nginx/auth.lua). There is no hosted per-request control: the module's `jitRouter` option is a local opt-in, not an enrollment request or a way to force vanilla quotes with an enrolled key. Vanilla rejects JIT-targeted quotes before approval with an actionable `UNSUPPORTED_ROUTER` error. JIT mode accepts Tycho quotes too, including trades the hosted API keeps on Tycho when JIT overhead would outweigh the improvement.
+
+A self-hosted Fynd [honors `x-jit-router: true`](https://github.com/propeller-heads/fynd/blob/21bb963d6015304cc70ce413172c9849a820f88d/fynd-rpc/src/api/jit_router.rs) when its operator configures `JIT_ROUTER_ADDRESS`; without that setting it returns Tycho quotes. The module sends the header only for self-hosted Ethereum JIT mode. See [Fynd InBlock on Ethereum](../README.md#fynd-inblock-on-ethereum).
 
 ## Unresolved
 
 - Not yet published to npm.
-- Whether some routes need more gas than WDK's estimate on live chains. In fork replays of raw Fynd transactions, three routes failed at Anvil's exact estimate and succeeded with twice the gas: an RFQ route on Base, a PancakeSwap v3 route on Arbitrum, and a Base Aerodrome pool whose hook reverted with `IG` well below the limit. The module passes no gas overrides, so WDK's estimate sets the limit.
+- Whether some routes need more gas than WDK's estimate on live chains. In fork replays of raw Fynd transactions, three routes failed at Anvil's exact estimate and succeeded with twice the gas: an RFQ route on Base, a PancakeSwap v3 route on Arbitrum, and a Base Aerodrome pool whose hook reverted with `IG` well below the limit. Tycho swaps pass no gas overrides, so WDK's estimate sets the limit.
+- The live fork test has not run against FyndJITRouter.
+- Hosted per-request router selection requires a Fynd API change; switching modes currently also requires the appropriate API key.
+- A public WDK gas estimate to replace the protected `_provider` dependency for JIT gas estimation. Local fixtures verify gas headroom and forwarding, not a real builder replacement. An out-of-gas replacement reverts the whole swap; it does not fall back to the quoted route.
 - Tether's Generic Implementation Requirements document has not been reviewed.
 - Tether confirmation for exact-input scope, account binding, fee estimates and caps, legacy fees, original-hash status and token discovery semantics.
 
 ## Upgrades
 
-- **WDK:** review published account methods, chain population, approvals, typed-data signing, receipts, errors and Swidge types. Check class identity, direct account construction and registration in a fresh packed consumer.
+- **WDK:** review published account methods, `_provider` access for JIT gas estimation, gas-limit pass-through, chain population, approvals, typed-data signing, receipts, errors and Swidge types. Check class identity, direct account construction and registration in a fresh packed consumer.
 - **Fynd:** compare deployed responses with parser fixtures, including slippage, fee arithmetic, the signature offset, gas units, token discovery and timeout and error handling. Run the live fork test.
-- **Router:** compare deployed code, ABI, EIP-712 domain, client-fee type and fee behavior against the pinned sources. Update constants, validator, fixture router and tests together.
+- **Router:** compare deployed code, ABI, EIP-712 domain, client-fee type and fee behavior against the pinned sources. On Ethereum, check that FyndJITRouter's `ROUTER()` is the pinned router and its `ROUTER_DOMAIN_SEPARATOR` matches the signing domain. Update constants, validator, fixture router and tests together.
 - **Package:** update `types/` by hand for changed JSDoc; test exports, cap boundaries, approvals, partial failures, status and discovery. Run Node and Bare checks, audit dependencies and inspect the pack for secrets. Record changed contracts in the changelog.

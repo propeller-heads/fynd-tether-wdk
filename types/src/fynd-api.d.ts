@@ -3,14 +3,16 @@ export class FyndApi {
     /**
      * The hosted gateway (or a proxy in front of it) serves each chain at `/v1/{chain}`;
      * a self-hosted Fynd serves its one chain at `/v1` without authentication.
-     * @param {{baseUrl?: string, selfHostedUrl?: string, apiKey?: string, chain: string, timeoutMs?: number}} config
+     * @param {{baseUrl?: string, selfHostedUrl?: string, apiKey?: string, chain: string, timeoutMs?: number,
+     *   jitRouter?: boolean}} config
      */
-    constructor({ baseUrl, selfHostedUrl, apiKey, chain, timeoutMs }: {
+    constructor({ baseUrl, selfHostedUrl, apiKey, chain, timeoutMs, jitRouter }: {
         baseUrl?: string;
         selfHostedUrl?: string;
         apiKey?: string;
         chain: string;
         timeoutMs?: number;
+        jitRouter?: boolean;
     });
     /** @returns {Promise<{chainId: number, routerAddress: string | null}>} */
     info(): Promise<{

@@ -20,7 +20,8 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
      * @throws {ProviderRequiredError} If the account is not connected to a provider.
      * @throws {ProviderError} If Fynd or the RPC provider fails, or Fynd returns an invalid response or transaction.
      * @throws {SwidgeError} If the executable minimum misses `slippage` (`SLIPPAGE_TOO_HIGH`) or `minAmountOut`
-     *   (`COULD_NOT_MET_THRESHOLD`), or Fynd finds no route (`NO_ROUTE_FOUND`, `INSUFFICIENT_LIQUIDITY`).
+     *   (`COULD_NOT_MET_THRESHOLD`), Fynd finds no route (`NO_ROUTE_FOUND`, `INSUFFICIENT_LIQUIDITY`), or Fynd
+     *   targets FyndJITRouter without `jitRouter: true` (`UNSUPPORTED_ROUTER`).
      */
     quoteSwidge(options: SwidgeOptions): Promise<FyndSwidgeQuote>;
     /**
@@ -40,8 +41,9 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
      *   `transactionMaxFee` before anything is broadcast.
      * @throws {SwidgeError} Before any transaction, if the quote misses `slippage` (`SLIPPAGE_TOO_HIGH`) or
      *   `minAmountOut` (`COULD_NOT_MET_THRESHOLD`), Fynd finds no route (`NO_ROUTE_FOUND`, `INSUFFICIENT_LIQUIDITY`),
-     *   a network fee cap cannot be checked (`FEE_ESTIMATE_UNAVAILABLE`), or another swap from the account is
-     *   executing (`EXECUTION_IN_PROGRESS`).
+     *   Fynd targets FyndJITRouter without `jitRouter: true` (`UNSUPPORTED_ROUTER`), a network fee cap cannot be
+     *   checked or a FyndJITRouter swap has no account provider to estimate its gas (`FEE_ESTIMATE_UNAVAILABLE`),
+     *   or another swap from the account is executing (`EXECUTION_IN_PROGRESS`).
      * @throws {FyndExecutionError} If execution stops after it began sending: a transaction was or may have
      *   been broadcast, or the wallet rejected one in simulation (`submissionUnknown` is then false).
      *   `reason` is the cause's Swidge reason, or `undefined`.
@@ -70,10 +72,10 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
      * Returns the tokens Fynd tracks on the configured chain (quality 100, zero transfer tax) plus the
      * native token, from one consistent block. Fynd routes between any listed tokens, so with `fromToken`
      * the result is the same list without `fromToken`. A `fromToken` that is not listed excludes nothing.
+     * A chain hint naming another chain returns no tokens.
      *
      * @param {import('@tetherto/wdk-wallet/protocols').SwidgeSupportedTokensOptions} [options] - Optional chain hints and source token.
      * @returns {Promise<import('@tetherto/wdk-wallet/protocols').SwidgeSupportedToken[]>} The supported tokens.
-     * @throws {ValueError} If a chain hint differs from the configured chain.
      * @throws {ProviderError} If Fynd fails, returns invalid metadata, or the list changes during pagination.
      */
     getSupportedTokens(options?: import("@tetherto/wdk-wallet/protocols").SwidgeSupportedTokensOptions): Promise<import("@tetherto/wdk-wallet/protocols").SwidgeSupportedToken[]>;
@@ -159,6 +161,10 @@ export type FyndConfig = {
      * - Seconds a signed swap stays valid before the router rejects it. Default 120.
      */
     deadlineSeconds?: number | undefined;
+    /**
+     * - On Ethereum, also accept quotes that target FyndJITRouter (Fynd InBlock). Default false; ignored on other chains.
+     */
+    jitRouter?: boolean | undefined;
     /**
      * - Default network fee cap for `swidge`, in basis points of the input value. No cap by default.
      */

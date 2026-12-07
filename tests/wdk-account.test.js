@@ -31,7 +31,7 @@ const inputAmount = 10n ** 16n
 const grossOutput = 1_000_000n
 
 let anvil, provider, rpcUrl, mockApi, baseUrl, snapshot, wdk, account, protocol, sender
-let quoteCalls, nextMinimum
+let quoteCalls, nextMinimum, destination
 let chainName = 'ethereum'
 let chainId = 1
 let router = CHAINS.ethereum.router
@@ -82,7 +82,7 @@ async function handleApi (request, response) {
     fee ? [fee.bps, fee.receiver, fee.max_contribution, fee.deadline, `0x${marker}`] : [0, ZeroAddress, 0, MaxUint256, '0x'],
     AbiCoder.defaultAbiCoder().encode(['uint256'], [grossOutput])
   ])
-  const transaction = { to: router, data: calldata.replace(marker, '00'.repeat(65)), value: tokenIn === native ? order.amount : '0' }
+  const transaction = { to: destination ?? router, data: calldata.replace(marker, '00'.repeat(65)), value: tokenIn === native ? order.amount : '0' }
   if (fee) transaction.client_fee_signature_offset = (calldata.indexOf(marker) - 2) / 2
   response.end(JSON.stringify({ orders: [{
     status: 'success', amount_in: order.amount, amount_out: grossOutput.toString(),
@@ -148,6 +148,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   quoteCalls = []
   nextMinimum = (_count, minimum) => minimum
+  destination = undefined
   await selectChain('ethereum', 1)
   const setupSigner = await provider.getSigner(1)
   for (const token of [inputToken, usdt]) {
@@ -298,6 +299,27 @@ describe('published WDK account against local fixture contracts', () => {
     expect(quoteCalls[1].order).toMatchObject({ token_in: inputToken, token_out: ZeroAddress, amount: inputAmount.toString() })
     await wait(result.hash)
     expect(await provider.getTransactionCount(sender)).toBe(nonce + 1)
+    expect(await new Contract(outputToken, tokenAbi, provider).balanceOf(recipient)).toBe(grossOutput)
+  }, 15000)
+
+  it('sends a JIT router mode swap to FyndJITRouter with 41k gas above the estimate', async () => {
+    // Forwards calldata and value to the fixture router, like FyndJITRouter when no builder route
+    // is stored. Enough for native input; ERC-20 input would need FyndJITRouter's transferFrom.
+    const jitRouter = CHAINS.ethereum.jitRouter
+    const forwarder = '0x365f5f375f5f365f3473' + router.slice(2) + '5af13d5f5f3e602a573d5ffd5b3d5ff3'
+    await provider.send('anvil_setCode', [jitRouter, forwarder])
+    destination = jitRouter
+    account.registerProtocol('fynd-jit', FyndSwidgeProtocol, { chainId, baseUrl, jitRouter: true })
+    await provider.send('anvil_setAutomine', [false])
+    const result = await account.getSwidgeProtocol('fynd-jit').swidge(options({ fromToken: ZeroAddress }))
+    const submitted = await provider.getTransaction(result.hash)
+    const call = { from: sender, to: submitted.to, value: toBeHex(submitted.value), data: submitted.data }
+    // The state the module estimated on, before the swap is mined.
+    const estimate = BigInt(await provider.send('eth_estimateGas', [call, 'latest']))
+    expect(submitted.to.toLowerCase()).toBe(jitRouter)
+    expect(submitted.gasLimit).toBe(estimate + 41_000n)
+    await provider.send('anvil_mine', [1])
+    await wait(result.hash)
     expect(await new Contract(outputToken, tokenAbi, provider).balanceOf(recipient)).toBe(grossOutput)
   }, 15000)
 

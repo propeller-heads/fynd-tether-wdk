@@ -10,6 +10,9 @@ import Fynd, {
 
 const config: FyndConfig = { chainId: 1, quoteSender: '0x1111111111111111111111111111111111111111', deadlineSeconds: 300 }
 const selfHosted: FyndConfig = { chainId: 8453, selfHostedUrl: 'http://localhost:3000' }
+new Fynd(undefined, { ...config, jitRouter: true })
+// @ts-expect-error JIT mode is a boolean opt-in.
+new Fynd(undefined, { ...config, jitRouter: 'true' })
 for (const chainId of [1, 8453, 42161, 56, 137, 130, 4663] as const) new Fynd(undefined, { ...config, chainId })
 // @ts-expect-error The hosted API does not support this chain.
 new Fynd(undefined, { chainId: 2 })

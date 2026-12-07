@@ -1,6 +1,8 @@
 /**
  * Check the supported router call's outer arguments before approvals or signing.
  * This does not inspect the opaque pool/executor route or independently price it.
+ * The destination must be the chain's Tycho router or, with `jit` on Ethereum, the FyndJITRouter
+ * in front of it; Fynd chooses which. Both take the same calldata.
  *
  * With `clientFee`, the calldata must carry that zero-fee receiver and deadline with an
  * unsigned placeholder, ready for {@link insertSignature}. Without it (quotes, which are never
@@ -11,6 +13,7 @@
  * @param {{ tokenIn: string, tokenOut: string, amountIn: bigint, recipient: string }} request
  * @param {Chain} chain
  * @param {ClientFee} [clientFee]
+ * @param {boolean} [jit] - JIT router mode: also accept FyndJITRouter.
  * @returns {{ to: string, value: bigint, data: string }}
  */
 export function validateTransaction(quote: {
@@ -28,14 +31,14 @@ export function validateTransaction(quote: {
     tokenOut: string;
     amountIn: bigint;
     recipient: string;
-}, chain: Chain, clientFee?: ClientFee): {
+}, chain: Chain, clientFee?: ClientFee, jit?: boolean): {
     to: string;
     value: bigint;
     data: string;
 };
 /**
  * The EIP-712 data the router verifies for client-fee parameters, built from the calldata
- * the wallet will send.
+ * the wallet will send. FyndJITRouter verifies it under the Tycho router's domain too.
  * @param {{ data: string }} transaction - A transaction accepted by {@link validateTransaction}.
  * @param {Chain} chain
  */
@@ -92,6 +95,7 @@ export const CHAINS: Readonly<{
         id: 1;
         name: "Ethereum";
         router: "0xe41c726421007e133a59365432fe886a73b45126";
+        jitRouter: "0x7e67f82476bb4bd4c5078f63e5a588dfd9cdd91e";
         nativeSymbol: "ETH";
     }>;
     base: Readonly<{

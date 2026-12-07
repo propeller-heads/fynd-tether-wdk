@@ -93,13 +93,15 @@ export class FyndApi {
   #baseUrl
   #apiKey
   #timeoutMs
+  #jitRouter
 
   /**
    * The hosted gateway (or a proxy in front of it) serves each chain at `/v1/{chain}`;
    * a self-hosted Fynd serves its one chain at `/v1` without authentication.
-   * @param {{baseUrl?: string, selfHostedUrl?: string, apiKey?: string, chain: string, timeoutMs?: number}} config
+   * @param {{baseUrl?: string, selfHostedUrl?: string, apiKey?: string, chain: string, timeoutMs?: number,
+   *   jitRouter?: boolean}} config
    */
-  constructor ({ baseUrl, selfHostedUrl, apiKey, chain, timeoutMs = 10000 }) {
+  constructor ({ baseUrl, selfHostedUrl, apiKey, chain, timeoutMs = 10000, jitRouter = false }) {
     if (selfHostedUrl !== undefined && (baseUrl !== undefined || apiKey !== undefined)) {
       throw new ValueError('selfHostedUrl cannot be combined with baseUrl or apiKey.')
     }
@@ -120,6 +122,9 @@ export class FyndApi {
     this.#baseUrl = `${url.href.replace(/\/$/, '')}/v1${selfHostedUrl === undefined ? `/${chain}` : ''}`
     this.#apiKey = apiKey
     this.#timeoutMs = timeoutMs
+    // A self-hosted Fynd reads x-jit-router from the caller. The hosted gateway sets it per API key
+    // and drops the client's, so only a self-hosted Fynd gets it.
+    this.#jitRouter = selfHostedUrl !== undefined && jitRouter
   }
 
   /** @returns {Promise<{chainId: number, routerAddress: string | null}>} */
@@ -261,7 +266,8 @@ export class FyndApi {
         headers: {
           Accept: 'application/json',
           ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
-          ...(this.#apiKey === undefined ? {} : { Authorization: this.#apiKey })
+          ...(this.#apiKey === undefined ? {} : { Authorization: this.#apiKey }),
+          ...(this.#jitRouter ? { 'x-jit-router': 'true' } : {})
         },
         body: body === undefined ? undefined : JSON.stringify(body),
         redirect: 'error', signal: controller.signal
