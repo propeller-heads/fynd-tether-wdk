@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import { Interface, isHexString } from 'ethers'
-import { NoSuchElementError, NotImplementedError, ProviderError, ValueError } from '@tetherto/wdk-wallet'
+import { NoSuchElementError, ProviderError, ProviderErrorReason, ValueError } from '@tetherto/wdk-wallet'
 import { AccountRequiredError, ReadOnlyAccountRequiredError, SwidgeProtocol, SwidgeError } from '@tetherto/wdk-wallet/protocols'
 import { FyndApi } from './fynd-api.js'
 import { CHAINS, clientFeeTypedData, insertSignature, validateTransaction } from './router.js'
@@ -212,7 +212,8 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
       /** @type {{to: string, data: string, value: bigint, gasLimit?: bigint}} */
       let transaction = prepared.transaction
       if ('jitRouter' in this.#chain && transaction.to === this.#chain.jitRouter) {
-        transaction = { ...transaction, gasLimit: await this.#jitGasLimit(account, transaction) }
+        const gasLimit = await this.#jitProvider(account).estimateGas({ from: prepared.request.sender, ...transaction }) + JIT_GAS_HEADROOM
+        transaction = { ...transaction, gasLimit }
       }
       submissionUnknown = true
       const submitted = await account.sendTransaction(transaction)
@@ -254,13 +255,10 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
 
   /** @param {import('@tetherto/wdk-wallet/protocols').SwidgeSupportedTokensOptions} [options]
    * @returns {Promise<import('@tetherto/wdk-wallet/protocols').SwidgeSupportedToken[]>}
+   * @throws {ProviderError} If Fynd returns unexpected metadata or cannot list tokens.
    */
   async getSupportedTokens (options = {}) {
-    this.#checkChain(options.fromChain)
-    this.#checkChain(options.toChain)
-    if (options.fromToken !== undefined) {
-      throw new NotImplementedError('Fynd pair-scoped token discovery')
-    }
+    if (!this.#supportsChain(options.fromChain) || !this.#supportsChain(options.toChain)) return []
     await this.#checkRouter()
     const tokens = await this.#api.tokens()
     return [
@@ -273,9 +271,14 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
 
   /** @param {string | number | undefined} chain */
   #checkChain (chain) {
-    if (chain !== undefined && chain !== this.#chain.id && chain !== this.#chainName && chain !== String(this.#chain.id)) {
+    if (!this.#supportsChain(chain)) {
       throw new ValueError('Only swaps and discovery on the configured chain are supported.')
     }
+  }
+
+  /** @param {string | number | undefined} chain */
+  #supportsChain (chain) {
+    return chain === undefined || chain === this.#chain.id || chain === this.#chainName || chain === String(this.#chain.id)
   }
 
   /** @param {SwidgeOptions} options @param {boolean} execute @returns {Promise<SwapRequest>} */
@@ -323,6 +326,7 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
     }
     if (clientFee) {
       if (!this.#account?.signTypedData) throw new AccountRequiredError('A writable ordinary WDK EVM account is required.')
+      if ('jitRouter' in this.#chain && transaction.to === this.#chain.jitRouter) this.#jitProvider(this.#account)
       const signature = await this.#account.signTypedData(clientFeeTypedData(transaction, this.#chain))
       transaction = insertSignature(transaction, quote.signatureOffset, signature)
     }
@@ -336,7 +340,9 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
   async #checkRouter () {
     const check = this.#routerCheck ?? this.#api.info().then(info => {
       if (info.chainId !== this.#chain.id || info.routerAddress?.toLowerCase() !== this.#chain.router.toLowerCase()) {
-        throw new SwidgeError('Fynd metadata does not match the supported chain and router.', { reason: 'UNSUPPORTED_ROUTER' })
+        throw new ProviderError('Fynd metadata does not match the supported chain and router.', {
+          reason: ProviderErrorReason.INTERNAL_SERVER_ERROR
+        })
       }
     })
     this.#routerCheck = check
@@ -369,19 +375,17 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
   }
 
   /**
-   * eth_estimateGas covers only the quoted route. A route a builder stored for the swap needs
-   * more gas, and a swap that runs out of it reverts whole: the quoted route does not run as a
-   * fallback. Unused headroom is not charged. WDK has no public gas estimate, so this reads the
-   * ethers provider its EVM accounts keep in `_provider`.
-   * @param {WritableAccount} account @param {{to:string,data:string,value:bigint}} transaction
+   * WDK has no public gas estimate. Check its protected provider before JIT approvals, then
+   * estimate the signed transaction after approvals, adding headroom for a builder's route.
+   * @param {EvmAccount} account
    */
-  async #jitGasLimit (account, transaction) {
+  #jitProvider (account) {
     const provider = /** @type {{_provider?: import('ethers').Provider}} */ (/** @type {unknown} */ (account))._provider
     if (typeof provider?.estimateGas !== 'function') {
       throw new SwidgeError('The account exposes no provider to estimate the FyndJITRouter gas limit.',
         { reason: 'FEE_ESTIMATE_UNAVAILABLE' })
     }
-    return await provider.estimateGas({ from: await account.getAddress(), ...transaction }) + JIT_GAS_HEADROOM
+    return provider
   }
 
   /** @param {string} tokenIn @param {bigint} amountIn @param {string} spender */
@@ -393,7 +397,7 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
   }
 
   /**
-   * Estimates are complete only on chains without an L1 data fee, without future approvals.
+   * Complete estimates exclude future approvals, L1 data fees and JIT builder replacements.
    * @param {import('./fynd-api.js').EncodedQuote} quote
    * @param {{to:string,data:string,value:bigint}} transaction
    * @param {string} tokenIn
@@ -405,7 +409,8 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
     const account = this.#account
     if (!account) return { amount: fallback, complete: false }
     let total = 0n
-    let complete = COMPLETE_FEE_ESTIMATE_CHAINS.has(this.#chain.id) && approvals.length === 0
+    let complete = COMPLETE_FEE_ESTIMATE_CHAINS.has(this.#chain.id) && approvals.length === 0 &&
+      !('jitRouter' in this.#chain && transaction.to === this.#chain.jitRouter)
     for (const approval of approvals) {
       const data = ERC20.encodeFunctionData('approve', [transaction.to, approval])
       try {

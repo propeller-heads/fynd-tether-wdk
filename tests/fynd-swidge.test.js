@@ -213,9 +213,13 @@ describe('public quote and execution modes', () => {
     expect(account.sendTransaction).not.toHaveBeenCalled()
   })
 
-  it('refuses delegated accounts before requesting executable quotes', async () => {
-    const { api, account, fetchMock } = harness()
-    account.getDelegation.mockResolvedValue({ isDelegated: true })
+  it.each([
+    ['delegated accounts', account => account.getDelegation.mockResolvedValue({ isDelegated: true })],
+    // ERC-4337 accounts ignore gasLimit, which JIT swaps need, and have no getDelegation.
+    ['accounts without getDelegation, such as ERC-4337 accounts', account => { delete account.getDelegation }]
+  ])('refuses %s before requesting executable quotes', async (_name, setup) => {
+    const { api, account, fetchMock } = harness({ config: { jitRouter: true } })
+    setup(account)
     await expect(api.swidge(options)).rejects.toThrow('ordinary')
     expect(fetchMock).not.toHaveBeenCalled()
   })
@@ -261,9 +265,9 @@ describe('public quote and execution modes', () => {
   it('rejects Fynd metadata for a different chain or router', async () => {
     const { api, account, state } = harness({ allowance: 0n })
     state.infoPatch = { chain_id: 8453 }
-    await expect(api.swidge(options)).rejects.toMatchObject({ reason: 'UNSUPPORTED_ROUTER' })
+    await expect(api.swidge(options)).rejects.toMatchObject({ name: 'ProviderError', reason: 'INTERNAL_SERVER_ERROR' })
     state.infoPatch = { router_address: SENDER }
-    await expect(api.swidge(options)).rejects.toMatchObject({ reason: 'UNSUPPORTED_ROUTER' })
+    await expect(api.swidge(options)).rejects.toMatchObject({ name: 'ProviderError', reason: 'INTERNAL_SERVER_ERROR' })
     expect(account.approve).not.toHaveBeenCalled()
   })
 })
@@ -302,14 +306,14 @@ describe('allowances, fresh execution and partial progress', () => {
     expect(account.signTypedData.mock.calls[0][0].domain.verifyingContract).toBe(CHAINS.ethereum.router)
   })
 
-  it('keeps confirmed approvals when a JIT gas estimate is unavailable, without submitting the swap', async () => {
+  it.each([undefined, { estimateGas: 0 }])('rejects a JIT execution with an unusable provider (%j) before approvals', async provider => {
     const { api, account, state } = harness({ allowance: 0n, config: { jitRouter: true } })
     state.destination = JIT_ROUTER
-    account._provider = undefined
-    await expect(api.swidge(options)).rejects.toMatchObject({
-      stage: 'swap submission', transactions: [{ hash: hash(1), type: 'approval' }], submissionUnknown: false,
-      cause: { reason: 'FEE_ESTIMATE_UNAVAILABLE' }
-    })
+    account._provider = provider
+    await expect(api.quoteSwidge(options)).resolves.toMatchObject({ toTokenAmountMin: 19881n })
+    await expect(api.swidge(options)).rejects.toMatchObject({ name: 'SwidgeError', reason: 'FEE_ESTIMATE_UNAVAILABLE' })
+    expect(account.approve).not.toHaveBeenCalled()
+    expect(account.waitForTransaction).not.toHaveBeenCalled()
     expect(account.sendTransaction).not.toHaveBeenCalled()
   })
 
@@ -368,6 +372,17 @@ describe('allowances, fresh execution and partial progress', () => {
     await expect(api.swidge(options)).rejects.toMatchObject({
       stage: 'quote refresh', transactions: [{ type: 'approval' }], cause: { reason: 'ALLOWANCE_INSUFFICIENT' }
     })
+    expect(account.sendTransaction).not.toHaveBeenCalled()
+  })
+
+  it('checks JIT provider support again if the requote changes from Tycho to JIT', async () => {
+    const { api, account } = switchingRouters([CHAINS.ethereum.router, JIT_ROUTER])
+    account._provider = undefined
+    await expect(api.swidge(options)).rejects.toMatchObject({
+      stage: 'quote refresh', transactions: [{ hash: hash(1), type: 'approval' }], submissionUnknown: false,
+      cause: { reason: 'FEE_ESTIMATE_UNAVAILABLE' }
+    })
+    expect(account.approve).toHaveBeenCalledExactlyOnceWith({ token: WETH, spender: CHAINS.ethereum.router, amount: AMOUNT })
     expect(account.sendTransaction).not.toHaveBeenCalled()
   })
 
@@ -536,6 +551,24 @@ describe('requested fee caps', () => {
     expect(account.sendTransaction).not.toHaveBeenCalled()
   })
 
+  it.each([WETH, ZeroAddress])('refuses a network cap for a JIT swap of %s without padding the reported fee', async fromToken => {
+    const { api, account, state } = harness({ config: { jitRouter: true } })
+    state.destination = JIT_ROUTER
+    await expect(api.swidge({ ...options, fromToken }, { maxNetworkFeeBps: 10000 }))
+      .rejects.toMatchObject({ reason: 'FEE_ESTIMATE_UNAVAILABLE' })
+    const quote = await api.quoteSwidge({ ...options, fromToken })
+    expect(quote.networkFeeComplete).toBe(false)
+    expect(quote.fees[0]).toMatchObject({ type: 'network', amount: 100n })
+    expect(account.approve).not.toHaveBeenCalled()
+    expect(account.sendTransaction).not.toHaveBeenCalled()
+  })
+
+  it('still permits a network cap for a preapproved Tycho quote in JIT mode', async () => {
+    const { api } = harness({ config: { jitRouter: true } })
+    await expect(api.swidge(options, { maxNetworkFeeBps: 100 }))
+      .resolves.toMatchObject({ id: SWAP_HASH, networkFeeComplete: true })
+  })
+
   it('rechecks the protocol cap after a confirmed approval', async () => {
     const { api, account, state } = harness({ allowance: 0n })
     account.waitForTransaction.mockImplementation(async () => {
@@ -616,21 +649,28 @@ describe('status, discovery and inherited WDK delegates', () => {
     await expect(api.getSwidgeStatus(SWAP_HASH)).rejects.toMatchObject({ name: 'ReadOnlyAccountRequiredError' })
   })
 
-  it('checks the Fynd chain before listing its tokens', async () => {
+  it.each([{ chain_id: 1 }, { router_address: SENDER }])('rejects unexpected Fynd metadata %j as a provider error before listing tokens', async infoPatch => {
     const { api, state, fetchMock } = harness({ chainId: 8453 })
-    state.infoPatch = { chain_id: 1 }
-    await expect(api.getSupportedTokens()).rejects.toMatchObject({ reason: 'UNSUPPORTED_ROUTER' })
+    state.infoPatch = infoPatch
+    await expect(api.getSupportedTokens()).rejects.toMatchObject({ name: 'ProviderError', reason: 'INTERNAL_SERVER_ERROR' })
     expect(fetchMock.mock.calls.some(([url]) => url.includes('/tokens?'))).toBe(false)
   })
 
-  it('filters token metadata, deduplicates native currency and validates discovery filters', async () => {
+  it('filters token metadata, deduplicates native currency and accepts fromToken hints', async () => {
     const { api, state } = harness()
     state.tokens.push({ address: ZeroAddress, symbol: 'ETH', decimals: 18, quality: 100, tax: 0 })
     state.tokens.push({ address: USDT, symbol: 'TAX', decimals: 6, quality: 100, tax: 1 })
     const tokens = await api.getSupportedTokens({ fromChain: 'ethereum', toChain: 1 })
     expect(tokens.map(token => token.token)).toEqual([ZeroAddress, WETH])
-    await expect(api.getSupportedTokens({ fromToken: WETH })).rejects.toMatchObject({ name: 'NotImplementedError' })
-    await expect(api.getSupportedTokens({ fromChain: 8453 })).rejects.toMatchObject({ name: 'ValueError' })
+    await expect(api.getSupportedTokens({ fromToken: WETH })).resolves.toEqual(tokens)
+  })
+
+  it.each([
+    { fromChain: 8453 }, { toChain: '8453' }, { fromChain: 'base', toChain: 1 }, { fromChain: 'ethereum', toChain: 'base' }
+  ])('returns no tokens for another-chain hints %j without querying Fynd', async filters => {
+    const { api, fetchMock } = harness({ mode: 'none' })
+    await expect(api.getSupportedTokens(filters)).resolves.toEqual([])
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it('uses inherited swap helpers and exposes their documented mixed-unit fee limitation', async () => {

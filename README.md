@@ -72,7 +72,7 @@ Keep API keys on a backend or behind your own proxy. HTTPS is required except on
 
 Give WDK an ethers provider with `cacheTimeout: -1`, as in the example below. From an RPC URL string, WDK builds a provider that caches the pending nonce for 250 ms, so back-to-back transactions from one account can reuse a nonce and fail. This affects every WDK module, not only this one.
 
-Configure WDK and the module for the same chain; the module cannot check the account's RPC network. Execution requires an ordinary, non-delegated EVM account that can sign typed data. ERC-4337, paymasters, EIP-7702 and Permit2 are unsupported.
+Configure WDK and the module for the same chain; the module cannot check the account's RPC network. Execution requires an ordinary, non-delegated EVM externally owned account (EOA) that can sign typed data. ERC-4337, paymasters, EIP-7702 and Permit2 are unsupported.
 
 ### Self-hosted Fynd
 
@@ -159,7 +159,7 @@ Keep `.env` local. Production wallets should use their existing custody flow for
 | `swidge(options, config?)` | Approves if needed, requotes after approval, signs the swap deadline, broadcasts one swap and returns `id`, `hash`, `transactions` and quoted amounts and fees. |
 | `getSwidgeStatus(id, options?)` | Looks up the original hash through a full or read-only account. |
 | `getSupportedChains()` | The supported chains above. |
-| `getSupportedTokens(options?)` | Tokens on the configured chain, from one consistent block. `fromToken` filtering is unsupported. |
+| `getSupportedTokens(options?)` | Tokens on the configured chain, from one consistent block. Another-chain hints return `[]`; `fromToken` leaves the list unchanged. |
 
 Swap options require `fromToken`, `toToken` and `fromTokenAmount`. `swidge` also requires `minAmountOut`, a positive floor in output-token base units that you set independently of Fynd. Optional: `recipient` (the sender by default), `slippage` (default `0.005`, or 0.5%) and a matching `toChain`. Chain hints accept the numeric ID, decimal string or API slug.
 
@@ -180,11 +180,11 @@ Token discovery uses Fynd's experimental `/tokens` endpoint. A changed block or 
 
 Same-chain swaps have no bridge fee, and the legacy `bridge`/`quoteBridge` helpers are unsupported. WDK's legacy `swap` helpers add both fees into one number in different tokens, so use Swidge's itemized fees. Positive slippage can increase the settled router fee.
 
-`networkFeeComplete` is true only with an account, no pending approval and a successful WDK estimate on Ethereum, BNB Smart Chain or Polygon. On Base, Arbitrum, Unichain and Robinhood Chain the estimate misses the L1 data fee. For JIT swaps, it covers the quoted route, not a builder's replacement; the extra gas limit is headroom, not a guaranteed maximum fee. WDK's separate `transactionMaxFee` checks the padded transaction's maximum cost. Without a WDK estimate, Fynd's gas × gas price is an indicative fallback; an omitted network fee means unknown cost, not zero.
+`networkFeeComplete` is true only for a Tycho-targeted swap with an account, no pending approval and a successful WDK estimate on Ethereum, BNB Smart Chain or Polygon. On Base, Arbitrum, Unichain and Robinhood Chain the estimate misses the L1 data fee. JIT swaps always report `false`: the expected fee covers the quoted route, not a builder's replacement. They reject `maxNetworkFeeBps` with `FEE_ESTIMATE_UNAVAILABLE` rather than checking a cap against that partial estimate. WDK's separate `transactionMaxFee` checks the padded transaction's maximum cost. Without a WDK estimate, Fynd's gas × gas price is an indicative fallback; an omitted network fee means unknown cost, not zero.
 
 Caps apply only to execution. The protocol cap compares the router fee with gross output. The network cap needs a complete estimate as above; it compares cost with the native input or an input-to-native valuation quote, and otherwise rejects before any write. Per-call caps override constructor values; `undefined` inherits, and zero remains active.
 
-Execution approves the validated contract the quote sends to. It skips sufficient allowance, otherwise approves the exact input, resetting nonzero insufficient Ethereum USDT allowance first. It confirms approvals before requoting. In JIT mode, if that requote switches to the other router and needs allowance, the module approves it and requotes once more. Any further allowance shortage, or insufficient allowance for the router just approved, stops with `ALLOWANCE_INSUFFICIENT`. **A later quote, cap, minimum or slippage failure can leave approvals active and gas spent.** Confirmed approval fees are added to the result's network fee.
+Execution approves the validated contract the quote sends to. For a JIT-targeted quote, it first checks for an `estimateGas`-capable account provider. It skips sufficient allowance, otherwise approves the exact input, resetting nonzero insufficient Ethereum USDT allowance first. It confirms approvals before requoting. In JIT mode, if that requote switches to the other router and needs allowance, the module approves it and requotes once more. Any further allowance shortage, or insufficient allowance for the router just approved, stops with `ALLOWANCE_INSUFFICIENT`. **A later quote, cap, minimum or slippage failure can leave approvals active and gas spent.** Confirmed approval fees are added to the result's network fee.
 
 Persist returned transaction hashes. `FyndExecutionError` exposes `stage`, `transactions`, `submissionUnknown` and `cause`. If submission is unknown, reconcile wallet history before resubmitting.
 
@@ -207,12 +207,17 @@ Replacement tracking belongs to the wallet. A supplied hash is not checked to be
 | `InvalidTokenError` | A token is not an EVM address or the native address. |
 | `AccountRequiredError`, `ReadOnlyAccountRequiredError` | The call needs a writable or read-only account. |
 | `MaximumFeeExceededError` | A quoted fee exceeds its cap. |
-| `ProviderError` | Fynd HTTP, timeout or response-format failures. |
+| `ProviderError` | Fynd HTTP, timeout, response-format or unexpected chain/router metadata failures. |
 | `SwidgeError` | `reason` is `INVALID_TRANSACTION`, `UNSUPPORTED_ROUTER`, `SLIPPAGE_TOO_HIGH`, `COULD_NOT_MET_THRESHOLD`, `FEE_ESTIMATE_UNAVAILABLE`, `APPROVAL_FAILED`, `ALLOWANCE_INSUFFICIENT`, `EXECUTION_IN_PROGRESS` or `FYND_<STATUS>` for a failed Fynd quote. |
-| `NotImplementedError` | Pair-scoped token discovery. |
 | `FyndExecutionError` | Execution stopped after it started; see above. |
 
 Wallet and RPC failures can propagate their own errors. Messages and causes are not stable contracts. See [compatibility](docs/compatibility.md) for WDK and router details.
+
+## Known limitations
+
+- The live-fork tests have not yet been run against the updated Tycho deployments or FyndJITRouter. Local fixtures cover approvals, signing and the gas-limit override, not live routes or builder replacements.
+- Hosted InBlock requires API-key enrollment by the Fynd team. The gateway selects JIT per key, with no per-request switch; `jitRouter: true` only permits those quotes locally.
+- JIT gas estimation reads WDK's protected `_provider` because WDK has no public gas estimate. JIT execution requires an ordinary, non-delegated EOA account that honors `sendTransaction`'s `gasLimit`. ERC-4337 accounts are unsupported: their bundler estimates user-operation gas, so the transaction's 41,000-gas headroom would not apply. They lack `getDelegation`, so `swidge` rejects them before any request.
 
 ## Development
 
