@@ -20,9 +20,13 @@ import { token } from './amounts.js'
 /** @typedef {{ receiver: string, deadline: bigint }} ClientFee */
 
 // Addresses: tycho-execution 0.540.1, config/router_addresses.json.
+// jitRouter: Fynd InBlock's FyndJITRouter, which fronts the Tycho router with the same calldata.
 // Source and upgrades: docs/compatibility.md#router-contract.
 export const CHAINS = Object.freeze({
-  ethereum: Object.freeze({ id: 1, name: 'Ethereum', router: '0xe41c726421007e133a59365432fe886a73b45126', nativeSymbol: 'ETH' }),
+  ethereum: Object.freeze({
+    id: 1, name: 'Ethereum', router: '0xe41c726421007e133a59365432fe886a73b45126',
+    jitRouter: '0x7e67f82476bb4bd4c5078f63e5a588dfd9cdd91e', nativeSymbol: 'ETH'
+  }),
   base: Object.freeze({ id: 8453, name: 'Base', router: '0xd374c00614f95492d816b5957e3797ce3f0c445c', nativeSymbol: 'ETH' }),
   arbitrum: Object.freeze({ id: 42161, name: 'Arbitrum', router: '0x1b82e8c16ce8e17535c9b6b8ad107f61b0b192b5', nativeSymbol: 'ETH' }),
   bsc: Object.freeze({ id: 56, name: 'BNB Smart Chain', router: '0xee7ece626064bda1c6afdb8a281afe44eabd3242', nativeSymbol: 'BNB' }),
@@ -73,6 +77,8 @@ function decode (data) {
 /**
  * Check the supported router call's outer arguments before approvals or signing.
  * This does not inspect the opaque pool/executor route or independently price it.
+ * The destination must be the chain's Tycho router or, with `jit` on Ethereum, the FyndJITRouter
+ * in front of it; Fynd chooses which. Both take the same calldata.
  *
  * With `clientFee`, the calldata must carry that zero-fee receiver and deadline with an
  * unsigned placeholder, ready for {@link insertSignature}. Without it (quotes, which are never
@@ -83,9 +89,10 @@ function decode (data) {
  * @param {{ tokenIn: string, tokenOut: string, amountIn: bigint, recipient: string }} request
  * @param {Chain} chain
  * @param {ClientFee} [clientFee]
+ * @param {boolean} [jit] - JIT router mode: also accept FyndJITRouter.
  * @returns {{ to: string, value: bigint, data: string }}
  */
-export function validateTransaction (quote, request, chain, clientFee) {
+export function validateTransaction (quote, request, chain, clientFee, jit = false) {
   const { transaction } = quote
   let tokenIn, tokenOut, recipient, destination
   try {
@@ -96,7 +103,15 @@ export function validateTransaction (quote, request, chain, clientFee) {
   } catch {
     throw invalid('invalid token, recipient or destination address')
   }
-  if (destination !== chain.router || recipient === chain.router || recipient === ZeroAddress) {
+  /** @type {string[]} */
+  const routers = 'jitRouter' in chain ? [chain.router, chain.jitRouter] : [chain.router]
+  // The hosted API picks the router per API key, so a key enrolled in Fynd InBlock gets
+  // FyndJITRouter quotes whatever this module's mode.
+  if (!jit && 'jitRouter' in chain && destination === chain.jitRouter) {
+    throw new SwidgeError('Fynd sent the swap to FyndJITRouter. Set jitRouter: true, or use an API key ' +
+      'that is not enrolled in Fynd InBlock.', { reason: 'UNSUPPORTED_ROUTER' })
+  }
+  if (!routers.includes(destination) || routers.includes(recipient) || recipient === ZeroAddress) {
     throw invalid('router or recipient does not match the supported wallet swap')
   }
   if (quote.amountIn !== request.amountIn || request.amountIn <= 0n || quote.grossOutput <= 0n ||
@@ -142,7 +157,7 @@ export function validateTransaction (quote, request, chain, clientFee) {
 
 /**
  * The EIP-712 data the router verifies for client-fee parameters, built from the calldata
- * the wallet will send.
+ * the wallet will send. FyndJITRouter verifies it under the Tycho router's domain too.
  * @param {{ data: string }} transaction - A transaction accepted by {@link validateTransaction}.
  * @param {Chain} chain
  */
