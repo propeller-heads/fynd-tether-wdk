@@ -2,9 +2,13 @@
 
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { readFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { promisify } from 'node:util'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:http'
-import { spawn, spawnSync } from 'node:child_process'
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { AbiCoder, Contract, Interface, JsonRpcProvider, MaxUint256, ZeroAddress, toBeHex } from 'ethers'
 import WDK from '@tetherto/wdk'
@@ -27,7 +31,7 @@ const inputAmount = 10n ** 16n
 const grossOutput = 1_000_000n
 
 let anvil, provider, rpcUrl, mockApi, baseUrl, snapshot, wdk, account, protocol, sender
-let quoteCalls, nextMinimum
+let quoteCalls, nextMinimum, destination
 let chainName = 'ethereum'
 let chainId = 1
 let router = CHAINS.ethereum.router
@@ -78,7 +82,7 @@ async function handleApi (request, response) {
     fee ? [fee.bps, fee.receiver, fee.max_contribution, fee.deadline, `0x${marker}`] : [0, ZeroAddress, 0, MaxUint256, '0x'],
     AbiCoder.defaultAbiCoder().encode(['uint256'], [grossOutput])
   ])
-  const transaction = { to: router, data: calldata.replace(marker, '00'.repeat(65)), value: tokenIn === native ? order.amount : '0' }
+  const transaction = { to: destination ?? router, data: calldata.replace(marker, '00'.repeat(65)), value: tokenIn === native ? order.amount : '0' }
   if (fee) transaction.client_fee_signature_offset = (calldata.indexOf(marker) - 2) / 2
   response.end(JSON.stringify({ orders: [{
     status: 'success', amount_in: order.amount, amount_out: grossOutput.toString(),
@@ -144,6 +148,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   quoteCalls = []
   nextMinimum = (_count, minimum) => minimum
+  destination = undefined
   await selectChain('ethereum', 1)
   const setupSigner = await provider.getSigner(1)
   for (const token of [inputToken, usdt]) {
@@ -297,6 +302,27 @@ describe('published WDK account against local fixture contracts', () => {
     expect(await new Contract(outputToken, tokenAbi, provider).balanceOf(recipient)).toBe(grossOutput)
   }, 15000)
 
+  it('sends a JIT router mode swap to FyndJITRouter with 41k gas above the estimate', async () => {
+    // Forwards calldata and value to the fixture router, like FyndJITRouter when no builder route
+    // is stored. Enough for native input; ERC-20 input would need FyndJITRouter's transferFrom.
+    const jitRouter = CHAINS.ethereum.jitRouter
+    const forwarder = '0x365f5f375f5f365f3473' + router.slice(2) + '5af13d5f5f3e602a573d5ffd5b3d5ff3'
+    await provider.send('anvil_setCode', [jitRouter, forwarder])
+    destination = jitRouter
+    account.registerProtocol('fynd-jit', FyndSwidgeProtocol, { chainId, baseUrl, jitRouter: true })
+    await provider.send('anvil_setAutomine', [false])
+    const result = await account.getSwidgeProtocol('fynd-jit').swidge(options({ fromToken: ZeroAddress }))
+    const submitted = await provider.getTransaction(result.hash)
+    const call = { from: sender, to: submitted.to, value: toBeHex(submitted.value), data: submitted.data }
+    // The state the module estimated on, before the swap is mined.
+    const estimate = BigInt(await provider.send('eth_estimateGas', [call, 'latest']))
+    expect(submitted.to.toLowerCase()).toBe(jitRouter)
+    expect(submitted.gasLimit).toBe(estimate + 41_000n)
+    await provider.send('anvil_mine', [1])
+    await wait(result.hash)
+    expect(await new Contract(outputToken, tokenAbi, provider).balanceOf(recipient)).toBe(grossOutput)
+  }, 15000)
+
   it('lets the router reject a signed swap mined after its deadline', async () => {
     account.registerProtocol('fynd-short', FyndSwidgeProtocol, { chainId, baseUrl, deadlineSeconds: 1 })
     const shortLived = account.getSwidgeProtocol('fynd-short')
@@ -324,4 +350,46 @@ describe('published WDK account against local fixture contracts', () => {
     expect((await account.getTransaction(result.hash)).success).toBe(false)
     expect((await protocol.getSwidgeStatus(result.hash)).status).toBe('failed')
   }, 15000)
+})
+
+describe('packed package under Bare', () => {
+  const repo = fileURLToPath(new URL('../', import.meta.url))
+  // Inside the repository, so the packed copy resolves its own dependencies from node_modules.
+  const consumer = join(repo, '.packed-consumer')
+
+  afterAll(() => rmSync(consumer, { recursive: true, force: true }))
+
+  it('registers, gets the protocol and executes a swidge from the packed Bare entry', async () => {
+    rmSync(consumer, { recursive: true, force: true })
+    const scope = join(consumer, 'node_modules', '@propellerheads')
+    mkdirSync(scope, { recursive: true })
+    const packDir = mkdtempSync(join(tmpdir(), 'fynd-pack-'))
+    try {
+      execFileSync('pnpm', ['pack', '--pack-destination', packDir], { cwd: repo, stdio: 'ignore' })
+      const [tarball] = readdirSync(packDir).filter(name => name.endsWith('.tgz'))
+      execFileSync('tar', ['-xzf', join(packDir, tarball), '-C', scope])
+    } finally {
+      rmSync(packDir, { recursive: true, force: true })
+    }
+    renameSync(join(scope, 'package'), join(scope, 'wdk-protocol-swidge-fynd'))
+    // Its own package scope, so the import resolves to the packed copy rather than a self-reference.
+    writeFileSync(join(consumer, 'package.json'), JSON.stringify({ name: 'packed-consumer', private: true, type: 'module' }))
+    for (const file of ['runtime-swidge.mjs', 'runtime-swidge-bare.mjs']) cpSync(new URL(file, import.meta.url), join(consumer, file))
+    const before = await new Contract(outputToken, tokenAbi, provider).balanceOf(recipient)
+    // Async, so this process's mock Fynd server keeps answering.
+    const { stdout } = await promisify(execFile)(join(repo, 'node_modules/.bin/bare'), [join(consumer, 'runtime-swidge-bare.mjs')], {
+      cwd: consumer, encoding: 'utf8', timeout: 30000,
+      env: { ...process.env, RPC_URL: rpcUrl, FYND_BASE_URL: baseUrl, TO_TOKEN: outputToken, RECIPIENT: recipient }
+    })
+    const result = JSON.parse(stdout.trim())
+    expect(result).toMatchObject({
+      runtime: 'bare', instance: true,
+      module: `file://${join(scope, 'wdk-protocol-swidge-fynd', 'bare.js')}`
+    })
+    await wait(result.hash)
+    const submitted = await provider.getTransaction(result.hash)
+    expect(submitted.to.toLowerCase()).toBe(router)
+    expect(submitted.value).toBe(inputAmount)
+    expect(await new Contract(outputToken, tokenAbi, provider).balanceOf(recipient) - before).toBe(grossOutput)
+  }, 60000)
 })

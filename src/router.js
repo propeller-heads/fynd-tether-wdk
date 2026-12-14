@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { ProviderError, ProviderErrorReason, ValueError } from '@tetherto/wdk-wallet'
 import { SwidgeError } from '@tetherto/wdk-wallet/protocols'
 import { getAddress, Interface, ZeroAddress } from 'ethers'
 import { token } from './amounts.js'
@@ -19,16 +20,22 @@ import { token } from './amounts.js'
 /** @typedef {(typeof CHAINS)[keyof typeof CHAINS]} Chain */
 /** @typedef {{ receiver: string, deadline: bigint }} ClientFee */
 
-// Addresses: tycho-execution 0.423.0, config/router_addresses.json.
+// Active TychoRouterV3 per chain in Tycho's deployment registry, effective 2026-11-16.
+// jitRouter: Fynd InBlock's FyndJITRouter, which fronts the Tycho router with the same calldata.
 // Source and upgrades: docs/compatibility.md#router-contract.
 export const CHAINS = Object.freeze({
-  ethereum: Object.freeze({ id: 1, name: 'Ethereum', router: '0x1644d2477f809cc2c71bccfd6dc9497e3f83210d', nativeSymbol: 'ETH' }),
-  base: Object.freeze({ id: 8453, name: 'Base', router: '0xaba5b53b03eafad1c5fc8bd5fc765fc85bb3de67', nativeSymbol: 'ETH' }),
-  arbitrum: Object.freeze({ id: 42161, name: 'Arbitrum', router: '0x924f147c50ea59f5180a26031a8b65b2aa1e81cd', nativeSymbol: 'ETH' }),
-  bsc: Object.freeze({ id: 56, name: 'BNB Smart Chain', router: '0x7f3d12bbafb8955e51b3ab9588b34c8ad95bda4e', nativeSymbol: 'BNB' }),
-  polygon: Object.freeze({ id: 137, name: 'Polygon', router: '0xbd4e6011f03355c2a377fd9af939322a7d0a1bc1', nativeSymbol: 'POL' }),
-  unichain: Object.freeze({ id: 130, name: 'Unichain', router: '0xcba5574597ad00ea250fd106dab4fc7461949635', nativeSymbol: 'ETH' }),
-  robinhood: Object.freeze({ id: 4663, name: 'Robinhood Chain', router: '0x09215a470bd585e59eb3f4b612fbd2678131ff9e', nativeSymbol: 'ETH' })
+  ethereum: Object.freeze({
+    id: 1, name: 'Ethereum', router: '0xe41c726421007e133a59365432fe886a73b45126',
+    jitRouter: '0x7e67f82476bb4bd4c5078f63e5a588dfd9cdd91e', nativeSymbol: 'ETH'
+  }),
+  base: Object.freeze({ id: 8453, name: 'Base', router: '0xd374c00614f95492d816b5957e3797ce3f0c445c', nativeSymbol: 'ETH' }),
+  arbitrum: Object.freeze({ id: 42161, name: 'Arbitrum', router: '0x1b82e8c16ce8e17535c9b6b8ad107f61b0b192b5', nativeSymbol: 'ETH' }),
+  bsc: Object.freeze({ id: 56, name: 'BNB Smart Chain', router: '0xee7ece626064bda1c6afdb8a281afe44eabd3242', nativeSymbol: 'BNB' }),
+  polygon: Object.freeze({ id: 137, name: 'Polygon', router: '0x4db0b661dc706f7e09e54273028b22f61f8f94c2', nativeSymbol: 'POL' }),
+  unichain: Object.freeze({ id: 130, name: 'Unichain', router: '0x556dff14e4a42259ebce4fa087323c1047e9a55a', nativeSymbol: 'ETH' }),
+  robinhood: Object.freeze({ id: 4663, name: 'Robinhood Chain', router: '0x6f460540b03651d2ad0ec28f777e4a0480a756a5', nativeSymbol: 'ETH' }),
+  arc: Object.freeze({ id: 5042, name: 'Arc', router: '0x52a1bc20f2b78461d7a03c32f6c7388d4587980f', nativeSymbol: 'USDC' }),
+  elysium: Object.freeze({ id: 99901, name: 'Elysium', router: '0x643577f3b0cb8ce1b1b73c6e872b907acacd2662', nativeSymbol: 'HYPE' })
 })
 
 const ROUTER_NATIVE = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
@@ -58,9 +65,9 @@ const CLIENT_FEE_TYPES = Object.freeze({
   ]
 })
 
-/** @param {string} message */
-function invalid (message) {
-  return new SwidgeError(`Invalid Fynd transaction: ${message}`, { reason: 'INVALID_TRANSACTION' })
+/** Fynd calldata that does not match the request is a provider failure. @param {string} message @param {unknown} [cause] */
+function invalid (message, cause) {
+  return new ProviderError(`Invalid Fynd transaction: ${message}`, { reason: ProviderErrorReason.INTERNAL_SERVER_ERROR, cause })
 }
 
 /** @param {string} data */
@@ -73,6 +80,8 @@ function decode (data) {
 /**
  * Check the supported router call's outer arguments before approvals or signing.
  * This does not inspect the opaque pool/executor route or independently price it.
+ * The destination must be the chain's Tycho router or, with `jit` on Ethereum, the FyndJITRouter
+ * in front of it; Fynd chooses which. Both take the same calldata.
  *
  * With `clientFee`, the calldata must carry that zero-fee receiver and deadline with an
  * unsigned placeholder, ready for {@link insertSignature}. Without it (quotes, which are never
@@ -83,9 +92,10 @@ function decode (data) {
  * @param {{ tokenIn: string, tokenOut: string, amountIn: bigint, recipient: string }} request
  * @param {Chain} chain
  * @param {ClientFee} [clientFee]
+ * @param {boolean} [jit] - JIT router mode: also accept FyndJITRouter.
  * @returns {{ to: string, value: bigint, data: string }}
  */
-export function validateTransaction (quote, request, chain, clientFee) {
+export function validateTransaction (quote, request, chain, clientFee, jit = false) {
   const { transaction } = quote
   let tokenIn, tokenOut, recipient, destination
   try {
@@ -93,10 +103,18 @@ export function validateTransaction (quote, request, chain, clientFee) {
     tokenOut = token(request.tokenOut)
     recipient = getAddress(request.recipient).toLowerCase()
     destination = getAddress(transaction.to).toLowerCase()
-  } catch {
-    throw invalid('invalid token, recipient or destination address')
+  } catch (error) {
+    throw invalid('invalid token, recipient or destination address', error)
   }
-  if (destination !== chain.router || recipient === chain.router || recipient === ZeroAddress) {
+  /** @type {string[]} */
+  const routers = 'jitRouter' in chain ? [chain.router, chain.jitRouter] : [chain.router]
+  // The hosted API picks the router per API key, so a key enrolled in Fynd InBlock gets
+  // FyndJITRouter quotes whatever this module's mode.
+  if (!jit && 'jitRouter' in chain && destination === chain.jitRouter) {
+    throw new SwidgeError('Fynd sent the swap to FyndJITRouter. Set jitRouter: true, or use an API key ' +
+      'that is not enrolled in Fynd InBlock.', { reason: 'UNSUPPORTED_ROUTER' })
+  }
+  if (!routers.includes(destination) || routers.includes(recipient) || recipient === ZeroAddress) {
     throw invalid('router or recipient does not match the supported wallet swap')
   }
   if (quote.amountIn !== request.amountIn || request.amountIn <= 0n || quote.grossOutput <= 0n ||
@@ -134,15 +152,15 @@ export function validateTransaction (quote, request, chain, clientFee) {
       throw invalid('empty or invalid swap route')
     }
   } catch (error) {
-    if (error instanceof SwidgeError) throw error
-    throw invalid('malformed calldata or unsupported router method')
+    if (error instanceof ProviderError) throw error
+    throw invalid('malformed calldata or unsupported router method', error)
   }
   return { to: destination, value: transaction.value, data: transaction.data }
 }
 
 /**
  * The EIP-712 data the router verifies for client-fee parameters, built from the calldata
- * the wallet will send.
+ * the wallet will send. FyndJITRouter verifies it under the Tycho router's domain too.
  * @param {{ data: string }} transaction - A transaction accepted by {@link validateTransaction}.
  * @param {Chain} chain
  */
@@ -178,7 +196,7 @@ export function clientFeeTypedData (transaction, chain) {
  */
 export function insertSignature (transaction, offset, signature) {
   if (typeof signature !== 'string' || !/^0x[0-9a-fA-F]{130}$/.test(signature)) {
-    throw invalid('the wallet returned an invalid client-fee signature')
+    throw new ValueError('WDK returned an invalid client-fee signature.')
   }
   if (offset === undefined) throw invalid('Fynd returned no client-fee signature offset')
   const start = 2 + offset * 2

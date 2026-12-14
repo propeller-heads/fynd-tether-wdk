@@ -1,7 +1,7 @@
 // Copyright 2026 PropellerHeads AG
 
 import { describe, expect, it } from 'vitest'
-import { AbiCoder, Interface, MaxUint256, Wallet, ZeroAddress, concat, keccak256, toUtf8Bytes, verifyTypedData } from 'ethers'
+import { AbiCoder, Interface, MaxUint256, TypedDataEncoder, Wallet, ZeroAddress, concat, keccak256, toUtf8Bytes, verifyTypedData } from 'ethers'
 import { CHAINS, clientFeeTypedData, insertSignature, validateTransaction } from '../src/router.js'
 
 // Declare the deployed ABI independently so selector changes cannot alter fixtures.
@@ -37,8 +37,8 @@ function fixture (method = 'singleSwap', overrides = {}, chain = CHAINS.ethereum
   const request = { tokenIn: weth, tokenOut: usdc, amountIn: 10n ** 18n, recipient: sender }
   return { quote, request, chain }
 }
-function validate ({ quote, request, chain }, fee) {
-  return validateTransaction(quote, request, chain, fee)
+function validate ({ quote, request, chain }, fee, jit) {
+  return validateTransaction(quote, request, chain, fee, jit)
 }
 // Calldata as Fynd encodes it for execution: zero-fee params naming the sender, with a placeholder.
 function unsigned (method = 'singleSwap', overrides = {}, receiver = sender) {
@@ -64,6 +64,14 @@ describe('router call validation', () => {
     const test = fixture('singleSwap', {}, chain)
     expect(validate(test).to).toBe(chain.router)
     expect(() => validateTransaction(test.quote, test.request, CHAINS.ethereum)).toThrow(/router/)
+  })
+
+  it('accepts the FyndJITRouter destination only in JIT router mode on Ethereum', () => {
+    const test = fixture('splitSwap')
+    test.quote.transaction.to = '0x7E67F82476BB4BD4C5078F63E5A588DFD9CDD91E'
+    expect(() => validate(test)).toThrow(/jitRouter: true/)
+    expect(validate(test, undefined, true).to).toBe('0x7e67f82476bb4bd4c5078f63e5a588dfd9cdd91e')
+    expect(() => validateTransaction(test.quote, test.request, CHAINS.base, undefined, true)).toThrow(/router or recipient/)
   })
 
   it('returns only the transaction fields that WDK should sign', () => {
@@ -104,9 +112,12 @@ describe('router call validation', () => {
     expect(() => validate(test)).toThrow(/calldata does not match/)
   })
 
-  it('rejects the router as recipient because that credits a vault balance', () => {
-    const test = fixture('singleSwap', { receiver: CHAINS.ethereum.router })
-    test.request.recipient = CHAINS.ethereum.router
+  it.each([
+    ['the router, which credits a vault balance', CHAINS.ethereum.router],
+    ['FyndJITRouter, which cannot pay out', CHAINS.ethereum.jitRouter]
+  ])('rejects %s as recipient', (_name, recipient) => {
+    const test = fixture('singleSwap', { receiver: recipient })
+    test.request.recipient = recipient
     expect(() => validate(test)).toThrow(/recipient/)
   })
 
@@ -166,7 +177,7 @@ describe('router call validation', () => {
       validate(test)
       throw new Error('validation unexpectedly passed')
     } catch (error) {
-      expect(error.reason).toBe('INVALID_TRANSACTION')
+      expect(error).toMatchObject({ name: 'ProviderError', reason: 'INTERNAL_SERVER_ERROR' })
       expect(error.message).not.toContain(test.quote.transaction.data)
     }
   })
@@ -219,6 +230,15 @@ describe('client-fee signing', () => {
     expect(verifyTypedData(typed.domain, typed.types, typed.message, signature)).toBe(wallet.address)
   })
 
+  it('signs a FyndJITRouter swap under the domain separator FyndJITRouter verifies', () => {
+    const test = unsigned('sequentialSwap')
+    test.quote.transaction.to = CHAINS.ethereum.jitRouter
+    const typed = clientFeeTypedData(validate(test, clientFee, true), CHAINS.ethereum)
+    // FyndJITRouter.ROUTER_DOMAIN_SEPARATOR() on Ethereum, read at block 26536717.
+    expect(TypedDataEncoder.hashDomain(typed.domain))
+      .toBe('0xc2f21a2d42edc3ef7534e37e982274b3f7beab5655f3519c87dea30bc8b70d02')
+  })
+
   it('writes a wallet signature over the placeholder and keeps the watermark', async () => {
     const test = owned()
     test.quote.transaction.data += '66796e64'
@@ -245,6 +265,6 @@ describe('client-fee signing', () => {
 
   it.each([undefined, '0x', '0x' + 'ab'.repeat(64), '0x' + 'zz'.repeat(65)])('rejects wallet signature %s', signature => {
     const test = owned()
-    expect(() => insertSignature(validate(test, signer), test.offset, signature)).toThrow(/invalid client-fee signature/)
+    expect(() => insertSignature(validate(test, signer), test.offset, signature)).toThrow(/WDK returned an invalid client-fee signature/)
   })
 })
