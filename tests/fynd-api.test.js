@@ -1,7 +1,7 @@
 // Copyright 2026 PropellerHeads AG
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ProviderError, ValueError } from '@tetherto/wdk-wallet'
+import { ProviderError } from '@tetherto/wdk-wallet'
 import { FyndApi } from '../src/fynd-api.js'
 
 const INPUT = '0x1111111111111111111111111111111111111111'
@@ -134,7 +134,7 @@ describe('hosted Fynd wire boundary', () => {
 
   it.each([[], [encodedOrder(), encodedOrder()], undefined])('requires exactly one response order', async (orders) => {
     fetchMock.mockResolvedValue(Response.json({ orders }))
-    await expect(api.quote(order, encoding)).rejects.toThrow('order count')
+    await expect(api.quote(order, encoding)).rejects.toMatchObject({ name: 'ProviderError', reason: 'INTERNAL_SERVER_ERROR', message: 'Fynd returned invalid quote order count.' })
   })
 })
 
@@ -169,15 +169,18 @@ describe('HTTP failures and configuration', () => {
   })
 
   it.each([
-    { baseUrl: 'http://api.example.com' }, { baseUrl: 'https://user:password@example.com' },
-    { baseUrl: 'https://example.com?key=secret' }, { baseUrl: 'https://example.com#fragment' },
-    { baseUrl: 'file:///tmp/example' }, { baseUrl: 'invalid' },
-    { timeoutMs: 0 }, { timeoutMs: Infinity }, { apiKey: 'key\r\nX-Evil: value' },
-    { selfHostedUrl: 'http://fynd.internal:3000' }, { selfHostedUrl: 'invalid' },
-    { selfHostedUrl: 'http://localhost:3000', apiKey: 'key' },
-    { selfHostedUrl: 'http://localhost:3000', baseUrl: 'https://example.com' }
-  ])('rejects unsafe configuration %j', config => {
-    expect(() => new FyndApi({ chain: 'ethereum', ...config })).toThrow(ValueError)
+    ...['http://api.example.com', 'https://user:password@example.com', 'https://example.com?key=secret', 'https://example.com#fragment', 'file:///tmp/example']
+      .map(baseUrl => [{ baseUrl }, 'baseUrl must use HTTPS without credentials, query or fragment (HTTP is allowed on localhost).']),
+    [{ baseUrl: 'invalid' }, 'baseUrl must be a valid HTTPS URL.'],
+    [{ timeoutMs: 0 }, 'timeoutMs must be a positive 32-bit integer.'],
+    [{ timeoutMs: Infinity }, 'timeoutMs must be a positive 32-bit integer.'],
+    [{ apiKey: 'key\r\nX-Evil: value' }, 'apiKey must be a nonempty printable ASCII token without whitespace.'],
+    [{ selfHostedUrl: 'http://fynd.internal:3000' }, 'selfHostedUrl must use HTTPS without credentials, query or fragment (HTTP is allowed on localhost).'],
+    [{ selfHostedUrl: 'invalid' }, 'selfHostedUrl must be a valid HTTPS URL.'],
+    [{ selfHostedUrl: 'http://localhost:3000', apiKey: 'key' }, 'selfHostedUrl cannot be combined with baseUrl or apiKey.'],
+    [{ selfHostedUrl: 'http://localhost:3000', baseUrl: 'https://example.com' }, 'selfHostedUrl cannot be combined with baseUrl or apiKey.']
+  ])('rejects unsafe configuration %j', (config, message) => {
+    expect(() => new FyndApi({ chain: 'ethereum', ...config })).toThrow(expect.objectContaining({ name: 'ValueError', message }))
   })
 
   it('allows a local proxy without an API key and preserves its base path', async () => {

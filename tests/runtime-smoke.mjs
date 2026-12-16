@@ -23,6 +23,12 @@ const apiKey = 'wdk-local-runtime-secret'
 check(typeof baseUrl === 'string' && baseUrl.startsWith('http://127.0.0.1:'), 'Smoke URL must be a local server.')
 check(FyndSwidgeProtocol === exports.FyndSwidgeProtocol, 'Default and named exports differ.')
 check(typeof exports.FyndExecutionError === 'function', 'Missing execution error export.')
+check(FyndSwidgeProtocol.prototype instanceof exports.SwidgeProtocol, 'Wrong protocol base class.')
+for (const name of ['ValueError', 'InvalidTokenError', 'ProviderRequiredError', 'ProviderError', 'NoSuchElementError',
+  'MaximumFeeExceededError', 'SwidgeError', 'AccountRequiredError', 'ReadOnlyAccountRequiredError', 'DisposalError']) {
+  check(typeof exports[name] === 'function', `Missing ${name} export.`)
+}
+check(exports.SwidgeErrorReason.SLIPPAGE_TOO_HIGH === 'SLIPPAGE_TOO_HIGH', 'Missing SwidgeErrorReason export.')
 check(!('ISwidgeProtocol' in exports), 'ISwidgeProtocol must remain a type-only export.')
 check(typeof fetch === 'function' && typeof URL === 'function' && typeof AbortController === 'function', 'Missing HTTP runtime globals.')
 

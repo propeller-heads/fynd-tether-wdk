@@ -14,23 +14,15 @@
 
 import { Interface, isError, isHexString } from 'ethers'
 import { InvalidTokenError, NoSuchElementError, ProviderError, ProviderErrorReason, ProviderRequiredError, ValueError } from '@tetherto/wdk-wallet'
-import { AccountRequiredError, SwidgeProtocol, SwidgeError, SwidgeErrorReason } from '@tetherto/wdk-wallet/protocols'
+import { AccountRequiredError, ReadOnlyAccountRequiredError, SwidgeProtocol, SwidgeError, SwidgeErrorReason } from '@tetherto/wdk-wallet/protocols'
 import { FyndApi } from './fynd-api.js'
 import { CHAINS, clientFeeTypedData, insertSignature, validateTransaction } from './router.js'
 import { NATIVE, address, amount, cap, enforceCap, minimumForSlippage, slippage, token } from './amounts.js'
 import { FyndExecutionError } from './errors.js'
 
+/** @typedef {import('@tetherto/wdk-wallet-evm').WalletAccountEvm} WritableAccount */
+/** @typedef {import('@tetherto/wdk-wallet-evm').WalletAccountReadOnlyEvm | WritableAccount} EvmAccount */
 /** @typedef {import('@tetherto/wdk-wallet').IWalletAccountReadOnly} WalletAccount */
-/**
- * @typedef {WalletAccount &
- *   Pick<import('@tetherto/wdk-wallet-evm').WalletAccountReadOnlyEvm, 'getAllowance' | 'quoteSendTransaction'> &
- *   Partial<Pick<import('@tetherto/wdk-wallet-evm').WalletAccountEvm, 'getDelegation' | 'approve' | 'sendTransaction' | 'signTypedData'>>
- * } EvmAccount
- */
-/**
- * @typedef {EvmAccount & Required<Pick<import('@tetherto/wdk-wallet-evm').WalletAccountEvm,
- *   'approve' | 'sendTransaction'>>} WritableAccount
- */
 /** @typedef {import('@tetherto/wdk-wallet/protocols').SwidgeOptions} SwidgeOptions */
 /** @typedef {import('@tetherto/wdk-wallet/protocols').SwidgeProtocolConfig} SwidgeProtocolConfig */
 /** @typedef {import('@tetherto/wdk-wallet/protocols').SwidgeQuote} SwidgeQuote */
@@ -98,14 +90,14 @@ const RPC_FAILURES = {
   ETIMEDOUT: ProviderErrorReason.REQUEST_TIMEOUT
 }
 
-/** @param {WalletAccount} account @returns {account is EvmAccount} */
+/** WDK's registration contract passes a generic account. @param {WalletAccount} account @returns {account is EvmAccount} */
 function hasEvmAllowance (account) {
   return typeof account === 'object' && account !== null && 'getAllowance' in account && typeof account.getAllowance === 'function'
 }
 
 /** @param {unknown} error */
 function simulationFailed (error) {
-  return isError(error, 'CALL_EXCEPTION') || isError(error, 'INSUFFICIENT_FUNDS')
+  return (isError(error, 'CALL_EXCEPTION') && error.data != null) || isError(error, 'INSUFFICIENT_FUNDS')
 }
 
 /**
@@ -116,7 +108,7 @@ function simulationFailed (error) {
 async function feeEstimate (quote) {
   let fee
   try {
-    fee = (await rpc(quote)).fee
+    fee = (await quote()).fee
   } catch (error) {
     if (simulationFailed(error)) return undefined
     throw error
@@ -127,14 +119,12 @@ async function feeEstimate (quote) {
 }
 
 /**
- * Whether ethers reported a JSON-RPC error that is not a revert: `UNKNOWN_ERROR`, or a
+ * Whether ethers reported a token read failure that is not a revert: a
  * `CALL_EXCEPTION` without revert data or a revert message (ethers files every `eth_call`
  * error, such as a rate limit, as `CALL_EXCEPTION`).
  * @param {unknown} error
  */
 function jsonRpcFailure (error) {
-  // ethers attaches the JSON-RPC error as `error` on UNKNOWN_ERROR and as `info.error` on CALL_EXCEPTION.
-  if (isError(error, 'UNKNOWN_ERROR')) return /** @type {{error?: unknown}} */ (error).error != null
   const rpcError = /** @type {{info?: {error?: {message?: unknown}}}} */ (error)?.info?.error
   return !!rpcError && isError(error, 'CALL_EXCEPTION') && error.data == null && !/revert/i.test(String(rpcError.message))
 }
@@ -149,13 +139,13 @@ async function rpc (call, tokenRead = false) {
     return await call()
   } catch (error) {
     const code = /** @type {{code?: unknown}} */ (error)?.code
-    let reason = typeof code === 'string' && Object.hasOwn(RPC_FAILURES, code) ? RPC_FAILURES[code] : undefined
-    if (!reason && (isError(error, 'UNKNOWN_ERROR') || tokenRead) && jsonRpcFailure(error)) {
-      reason = ProviderErrorReason.INTERNAL_SERVER_ERROR
-    }
-    if (reason) throw new ProviderError('The RPC provider request failed.', { reason, cause: error })
-    if (tokenRead && (isError(error, 'CALL_EXCEPTION') || isError(error, 'BAD_DATA'))) {
+    if (tokenRead && ((isError(error, 'CALL_EXCEPTION') && !jsonRpcFailure(error)) || isError(error, 'BAD_DATA'))) {
       throw new InvalidTokenError('fromToken is not an ERC-20 token on this chain.', { cause: error })
+    }
+    // ethers errors have a code and shortMessage; leave unrelated wallet and application errors intact.
+    if (typeof code === 'string' && (Object.hasOwn(RPC_FAILURES, code) || (error instanceof Error && 'shortMessage' in error))) {
+      const reason = Object.hasOwn(RPC_FAILURES, code) ? RPC_FAILURES[code] : ProviderErrorReason.INTERNAL_SERVER_ERROR
+      throw new ProviderError('The RPC provider request failed.', { reason, cause: error })
     }
     throw error
   }
@@ -205,9 +195,6 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
       throw new ValueError('deadlineSeconds must be a positive safe integer.')
     }
     // JIT router mode only changes Ethereum swaps; other chains have no FyndJITRouter.
-    if (config.jitRouter !== undefined && typeof config.jitRouter !== 'boolean') {
-      throw new ValueError('jitRouter must be a boolean.')
-    }
     this.#jit = config.jitRouter ?? false
     cap(config.maxNetworkFeeBps, 'maxNetworkFeeBps')
     cap(config.maxProtocolFeeBps, 'maxProtocolFeeBps')
@@ -225,7 +212,8 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
    *
    * @param {SwidgeOptions} options - The swap options.
    * @returns {Promise<FyndSwidgeQuote>} The quoted amounts and fees.
-   * @throws {ValueError} If the options are not valid, or there is no account and no `quoteSender`.
+   * @throws {ValueError} If the options are not valid.
+   * @throws {ReadOnlyAccountRequiredError} If neither an account nor a `quoteSender` is configured.
    * @throws {InvalidTokenError} If a token is not an EVM address, or `fromToken` is not an ERC-20 token.
    * @throws {ProviderRequiredError} If the account is not connected to a provider.
    * @throws {ProviderError} If Fynd or the RPC provider fails, or Fynd returns an invalid response or transaction.
@@ -247,6 +235,7 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
    * @param {SwidgeProtocolConfig} [config] - Fee caps for this call; `undefined` caps inherit the constructor's.
    * @returns {Promise<FyndSwidgeResult>} The swap hash, transactions, and quoted amounts and fees.
    * @throws {AccountRequiredError} If the protocol has no full EVM account.
+   * @throws {DisposalError} If the account has been disposed.
    * @throws {ValueError} If the options are not valid or the account is delegated.
    * @throws {InvalidTokenError} If a token is not an EVM address, or `fromToken` is not an ERC-20 token.
    * @throws {ProviderRequiredError} If the account is not connected to a provider.
@@ -260,13 +249,13 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
    *   or another swap from the account is executing (`EXECUTION_IN_PROGRESS`).
    * @throws {FyndExecutionError} If execution stops after it began sending: a transaction was or may have
    *   been broadcast, or the wallet rejected one in simulation (`submissionUnknown` is then false).
-   *   `reason` is the cause's Swidge reason, or `undefined`.
+   *   `reason` identifies the cause or an unknown broadcast outcome.
    */
   async swidge (options, config = {}) {
     options = { ...options }
     config = { ...config }
     const account = this.#account
-    if (!account || typeof account.approve !== 'function' || typeof account.sendTransaction !== 'function' ||
+    if (!account || !('approve' in account) || typeof account.approve !== 'function' || typeof account.sendTransaction !== 'function' ||
         typeof account.signTypedData !== 'function') {
       throw new AccountRequiredError('A writable ordinary WDK EVM account is required.')
     }
@@ -289,7 +278,7 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
     }
     EXECUTING_SENDERS.add(sender)
     try {
-      return await this.#execute(/** @type {WritableAccount} */ (account), options, limits)
+      return await this.#execute(account, options, limits)
     } finally {
       EXECUTING_SENDERS.delete(sender)
     }
@@ -346,7 +335,7 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
       let transaction = prepared.transaction
       if ('jitRouter' in this.#chain && transaction.to === this.#chain.jitRouter) {
         const { request, transaction: signed } = prepared
-        const gas = await rpc(() => this.#jitProvider(account).estimateGas({ from: request.sender, ...signed }))
+        const gas = await rpc(() => this.#gasProvider().estimateGas({ from: request.sender, ...signed }))
         transaction = { ...signed, gasLimit: gas + JIT_GAS_HEADROOM }
       }
       submissionUnknown = true
@@ -438,7 +427,10 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
 
   /** @param {SwidgeOptions} options @param {boolean} execute @returns {Promise<SwapRequest>} */
   async #request (options, execute) {
-    if (!options || options.toTokenAmount !== undefined) throw new ValueError('Fynd supports exact-input swaps only.')
+    if (!this.#account && this.#settings.quoteSender === undefined) {
+      throw new ReadOnlyAccountRequiredError('Connect an EVM account or configure quoteSender to quote a swap.')
+    }
+    if (options.toTokenAmount !== undefined) throw new ValueError('Fynd supports exact-input swaps only.')
     if (execute && options.minAmountOut === undefined) {
       throw new ValueError('Set minAmountOut, in output-token base units, to execute a swap.')
     }
@@ -480,9 +472,9 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
       throw new SwidgeError('The executable minimum is below minAmountOut.', { reason: SwidgeErrorReason.COULD_NOT_MET_THRESHOLD })
     }
     if (clientFee) {
-      if (!this.#account?.signTypedData) throw new AccountRequiredError('A writable ordinary WDK EVM account is required.')
+      if (!this.#account || !('signTypedData' in this.#account)) throw new AccountRequiredError('A writable ordinary WDK EVM account is required.')
       // Before any approval: a FyndJITRouter swap needs the account's provider for its gas limit.
-      if ('jitRouter' in this.#chain && transaction.to === this.#chain.jitRouter) this.#jitProvider(this.#account)
+      if ('jitRouter' in this.#chain && transaction.to === this.#chain.jitRouter) this.#gasProvider()
       const signature = await this.#account.signTypedData(clientFeeTypedData(transaction, this.#chain))
       transaction = insertSignature(transaction, quote.signatureOffset, signature)
     }
@@ -511,7 +503,8 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
   }
 
   /** @param {Prepared} prepared @param {{maxNetworkFeeBps?: bigint, maxProtocolFeeBps?: bigint}} limits */
-  async #enforceLimits ({ quote, request, approvals, network }, { maxNetworkFeeBps: networkCap, maxProtocolFeeBps: protocolCap }) {
+  async #enforceLimits (prepared, { maxNetworkFeeBps: networkCap, maxProtocolFeeBps: protocolCap }) {
+    const { quote, request, approvals, network, transaction } = prepared
     enforceCap(quote.routerFee, quote.grossOutput, protocolCap, 'protocol')
     if (networkCap !== undefined) {
       if (approvals.length) {
@@ -526,19 +519,31 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
         { ...request, receiver: request.recipient, tokenOut: NATIVE },
         { encode: false }
       )).grossOutput
+      // WDK otherwise chooses gas and fees again at signing. Check the envelope we actually send.
+      const provider = this.#gasProvider()
+      if (typeof provider.getFeeData !== 'function') throw new SwidgeError('The account cannot quote gas prices.', { reason: 'FEE_ESTIMATE_UNAVAILABLE' })
+      const gasLimit = await rpc(() => provider.estimateGas({ from: request.sender, ...transaction }))
+      const { maxFeePerGas, maxPriorityFeePerGas, gasPrice } = await rpc(() => provider.getFeeData())
+      const rate = maxFeePerGas ?? gasPrice
+      if (rate == null || rate <= 0n || gasLimit <= 0n || (maxFeePerGas != null && maxPriorityFeePerGas == null)) {
+        throw new SwidgeError('The provider returned incomplete gas fees.', { reason: 'FEE_ESTIMATE_UNAVAILABLE' })
+      }
+      network.amount = gasLimit * rate
       enforceCap(network.amount, value, networkCap, 'network')
+      Object.assign(transaction, maxFeePerGas != null
+        ? { gasLimit, maxFeePerGas, maxPriorityFeePerGas, type: 2 }
+        : { gasLimit, gasPrice, type: 0 })
     }
   }
 
   /**
    * WDK has no public gas estimate. Check its protected provider before JIT approvals, then
    * estimate the signed transaction after approvals, adding headroom for a builder's route.
-   * @param {EvmAccount} account
    */
-  #jitProvider (account) {
-    const provider = /** @type {{_provider?: import('ethers').Provider}} */ (/** @type {unknown} */ (account))._provider
+  #gasProvider () {
+    const provider = /** @type {{_provider?: import('ethers').Provider} | undefined} */ (/** @type {unknown} */ (this.#account))?._provider
     if (typeof provider?.estimateGas !== 'function') {
-      throw new SwidgeError('The account exposes no provider to estimate the FyndJITRouter gas limit.',
+      throw new SwidgeError('The account exposes no provider to estimate the gas limit.',
         { reason: 'FEE_ESTIMATE_UNAVAILABLE' })
     }
     return provider
@@ -570,11 +575,11 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
       !('jitRouter' in this.#chain && transaction.to === this.#chain.jitRouter)
     for (const approval of approvals) {
       const data = ERC20.encodeFunctionData('approve', [transaction.to, approval])
-      const fee = await feeEstimate(() => account.quoteSendTransaction({ to: tokenIn, value: 0n, data }))
+      const fee = await rpc(() => feeEstimate(() => account.quoteSendTransaction({ to: tokenIn, value: 0n, data })))
       if (fee === undefined) complete = false
       else total += fee
     }
-    const fee = await feeEstimate(() => account.quoteSendTransaction(transaction))
+    const fee = await rpc(() => feeEstimate(() => account.quoteSendTransaction(transaction)))
     if (fee === undefined) {
       complete = false
       total += fallback

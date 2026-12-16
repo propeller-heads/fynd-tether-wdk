@@ -15,7 +15,8 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
      *
      * @param {SwidgeOptions} options - The swap options.
      * @returns {Promise<FyndSwidgeQuote>} The quoted amounts and fees.
-     * @throws {ValueError} If the options are not valid, or there is no account and no `quoteSender`.
+     * @throws {ValueError} If the options are not valid.
+     * @throws {ReadOnlyAccountRequiredError} If neither an account nor a `quoteSender` is configured.
      * @throws {InvalidTokenError} If a token is not an EVM address, or `fromToken` is not an ERC-20 token.
      * @throws {ProviderRequiredError} If the account is not connected to a provider.
      * @throws {ProviderError} If Fynd or the RPC provider fails, or Fynd returns an invalid response or transaction.
@@ -33,6 +34,7 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
      * @param {SwidgeProtocolConfig} [config] - Fee caps for this call; `undefined` caps inherit the constructor's.
      * @returns {Promise<FyndSwidgeResult>} The swap hash, transactions, and quoted amounts and fees.
      * @throws {AccountRequiredError} If the protocol has no full EVM account.
+     * @throws {DisposalError} If the account has been disposed.
      * @throws {ValueError} If the options are not valid or the account is delegated.
      * @throws {InvalidTokenError} If a token is not an EVM address, or `fromToken` is not an ERC-20 token.
      * @throws {ProviderRequiredError} If the account is not connected to a provider.
@@ -46,7 +48,7 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
      *   or another swap from the account is executing (`EXECUTION_IN_PROGRESS`).
      * @throws {FyndExecutionError} If execution stops after it began sending: a transaction was or may have
      *   been broadcast, or the wallet rejected one in simulation (`submissionUnknown` is then false).
-     *   `reason` is the cause's Swidge reason, or `undefined`.
+     *   `reason` identifies the cause or an unknown broadcast outcome.
      */
     swidge(options: SwidgeOptions, config?: SwidgeProtocolConfig): Promise<FyndSwidgeResult>;
     /**
@@ -81,6 +83,8 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
     getSupportedTokens(options?: import("@tetherto/wdk-wallet/protocols").SwidgeSupportedTokensOptions): Promise<import("@tetherto/wdk-wallet/protocols").SwidgeSupportedToken[]>;
     #private;
 }
+export type WritableAccount = import("@tetherto/wdk-wallet-evm").WalletAccountEvm;
+export type EvmAccount = import("@tetherto/wdk-wallet-evm").WalletAccountReadOnlyEvm | WritableAccount;
 export type WalletAccount = import("@tetherto/wdk-wallet").IWalletAccountReadOnly;
 export type SwidgeOptions = import("@tetherto/wdk-wallet/protocols").SwidgeOptions;
 export type SwidgeProtocolConfig = import("@tetherto/wdk-wallet/protocols").SwidgeProtocolConfig;
