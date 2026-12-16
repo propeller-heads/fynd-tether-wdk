@@ -123,9 +123,17 @@ describe('public quote and execution modes', () => {
     expect(result.transactions).toEqual([
       { hash: hash(1), chain: chainId, type: 'approval' }, { hash: SWAP_HASH, chain: chainId, type: 'source' }
     ])
-    expect(result.fees.map(({ type, token, amount, chain }) => ({ type, token, amount, chain }))).toEqual([
-      { type: 'network', token: ZeroAddress, amount: 110n, chain: chainId },
-      { type: 'protocol', token: USDC, amount: 20n, chain: chainId }
+    expect(result.fees).toEqual([
+      {
+        type: 'network', token: ZeroAddress, amount: 110n, chain: chainId, included: false,
+        description: [1, 56, 137, 5042].includes(chainId)
+          ? 'Estimated network cost for all transactions; not a settlement guarantee.'
+          : 'Partial network estimate; may omit transaction costs and chain-specific fees.'
+      },
+      {
+        type: 'protocol', token: USDC, amount: 20n, chain: chainId, included: true,
+        description: 'Quoted Tycho router fee; positive-slippage fees can add to the settled fee.'
+      }
     ])
     expect(account.approve).toHaveBeenCalledExactlyOnceWith({ token: WETH, spender: CHAINS[slug].router, amount: AMOUNT })
     await expect(api.getSwidgeStatus(SWAP_HASH, { fromChain: chainId, toChain: slug })).resolves.toMatchObject({ status: 'completed', transactions: [{ chain: chainId }] })
@@ -384,6 +392,7 @@ describe('allowances, fresh execution and partial progress', () => {
   it('stops when the requote switches routers a second time and still lacks allowance', async () => {
     const { api, account } = switchingRouters([CHAINS.ethereum.router, JIT_ROUTER, CHAINS.ethereum.router], { approvedTycho: false })
     await expect(api.swidge(options)).rejects.toMatchObject({
+      name: 'FyndExecutionError', reason: 'APPROVAL_FAILED',
       stage: 'quote refresh', transactions: [{ type: 'approval' }, { type: 'approval' }],
       cause: { reason: 'APPROVAL_FAILED' }
     })
@@ -393,6 +402,7 @@ describe('allowances, fresh execution and partial progress', () => {
   it('stops when the requote names the router it just approved and its allowance is still short', async () => {
     const { api, account } = switchingRouters([CHAINS.ethereum.router], { approvedTycho: false })
     await expect(api.swidge(options)).rejects.toMatchObject({
+      name: 'FyndExecutionError', reason: 'APPROVAL_FAILED',
       stage: 'quote refresh', transactions: [{ type: 'approval' }], cause: { reason: 'APPROVAL_FAILED' }
     })
     expect(account.sendTransaction).not.toHaveBeenCalled()
@@ -402,6 +412,7 @@ describe('allowances, fresh execution and partial progress', () => {
     const { api, account } = switchingRouters([CHAINS.ethereum.router, JIT_ROUTER])
     account._provider = undefined
     await expect(api.swidge(options)).rejects.toMatchObject({
+      name: 'FyndExecutionError', reason: 'FEE_ESTIMATE_UNAVAILABLE',
       stage: 'quote refresh', transactions: [{ hash: hash(1), type: 'approval' }], submissionUnknown: false,
       cause: { reason: 'FEE_ESTIMATE_UNAVAILABLE' }
     })
@@ -449,7 +460,8 @@ describe('allowances, fresh execution and partial progress', () => {
     ['NETWORK_ERROR', 'ProviderError', { reason: 'NETWORK_ERROR' }], ['SERVER_ERROR', 'ProviderError', { reason: 'INTERNAL_SERVER_ERROR' }],
     ['TIMEOUT', 'ProviderError', { reason: 'REQUEST_TIMEOUT' }],
     ['ECONNREFUSED', 'ProviderError', { reason: 'NETWORK_ERROR' }],
-    ['CALL_EXCEPTION', 'InvalidTokenError', {}], ['BAD_DATA', 'InvalidTokenError', {}]
+    ['CALL_EXCEPTION', 'InvalidTokenError', { message: 'fromToken is not an ERC-20 token on this chain.' }],
+    ['BAD_DATA', 'InvalidTokenError', { message: 'fromToken is not an ERC-20 token on this chain.' }]
   ])('maps an ethers %s from the allowance read to %s with its cause', async (code, name, extra) => {
     const { api, account } = harness()
     const failure = code === 'ECONNREFUSED'
@@ -457,7 +469,7 @@ describe('allowances, fresh execution and partial progress', () => {
       : makeError('allowance read failed', code)
     account.getAllowance.mockRejectedValue(failure)
     await expect(api.quoteSwidge(options)).rejects.toMatchObject({ name, ...extra, cause: failure })
-    await expect(api.swidge(options)).rejects.toMatchObject({ name, cause: failure })
+    await expect(api.swidge(options)).rejects.toMatchObject({ name, ...extra, cause: failure })
     expect(account.approve).not.toHaveBeenCalled()
   })
 
@@ -470,7 +482,26 @@ describe('allowances, fresh execution and partial progress', () => {
   ])('tells %s on the allowance read apart from other JSON-RPC errors', async (_name, failure, name) => {
     const { api, account } = harness()
     account.getAllowance.mockRejectedValue(failure)
-    await expect(api.quoteSwidge(options)).rejects.toMatchObject({ name, cause: failure })
+    const expected = name === 'ProviderError' ? { reason: 'INTERNAL_SERVER_ERROR' } : { message: 'fromToken is not an ERC-20 token on this chain.' }
+    await expect(api.quoteSwidge(options)).rejects.toMatchObject({ name, ...expected, cause: failure })
+  })
+
+  it.each(['approve', 'sendTransaction'])('reports a rate limit during the final %s estimate as a provider failure', async method => {
+    const { api, account } = harness({ allowance: method === 'approve' ? 0n : AMOUNT })
+    const failure = makeError('missing revert data', 'CALL_EXCEPTION', { action: 'estimateGas', data: null })
+    account[method].mockRejectedValue(failure)
+    await expect(api.swidge(options)).rejects.toMatchObject({ name: 'ProviderError', reason: 'INTERNAL_SERVER_ERROR', cause: failure })
+  })
+
+  it('preserves prior approval progress when the final swap estimate fails before broadcast', async () => {
+    const { api, account } = harness({ allowance: 0n })
+    const failure = makeError('missing revert data', 'CALL_EXCEPTION', { action: 'estimateGas', data: null })
+    account.sendTransaction.mockRejectedValue(failure)
+    await expect(api.swidge(options)).rejects.toMatchObject({
+      name: 'FyndExecutionError', reason: 'PROVIDER_ERROR', submissionUnknown: false,
+      transactions: [{ hash: hash(1), type: 'approval' }],
+      cause: { name: 'ProviderError', reason: 'INTERNAL_SERVER_ERROR', cause: failure }
+    })
   })
 
   it.each([
@@ -495,7 +526,7 @@ describe('allowances, fresh execution and partial progress', () => {
     const failure = new MaximumFeeExceededError('Exceeded maximum fee cost for transaction operation.')
     account.sendTransaction.mockRejectedValue(failure)
     await expect(api.swidge(options)).rejects.toMatchObject({
-      name: 'FyndExecutionError', stage: 'swap submission', submissionUnknown: false,
+      name: 'FyndExecutionError', reason: 'EXECUTION_FAILED', stage: 'swap submission', submissionUnknown: false,
       transactions: [{ hash: hash(1), type: 'approval' }], cause: failure
     })
   })
@@ -516,7 +547,7 @@ describe('allowances, fresh execution and partial progress', () => {
     const { api, account } = harness({ allowance: 0n })
     account.waitForTransaction.mockResolvedValue(receipt)
     await expect(api.swidge(options)).rejects.toMatchObject({
-      name: 'FyndExecutionError', submissionUnknown: false,
+      name: 'FyndExecutionError', reason: 'APPROVAL_FAILED', submissionUnknown: false,
       transactions: [{ hash: hash(1), chain: 1, type: 'approval' }]
     })
     expect(account.sendTransaction).not.toHaveBeenCalled()
@@ -560,7 +591,7 @@ describe('allowances, fresh execution and partial progress', () => {
       return { finality: 'confirmed', success: true, fee: 10n }
     })
     await expect(api.swidge(options)).rejects.toMatchObject({
-      stage: 'quote refresh', transactions: [{ hash: hash(1) }], submissionUnknown: false,
+      name: 'FyndExecutionError', stage: 'quote refresh', transactions: [{ hash: hash(1) }], submissionUnknown: false,
       reason: 'SLIPPAGE_TOO_HIGH', cause: { reason: 'SLIPPAGE_TOO_HIGH' }
     })
     expect(account.sendTransaction).not.toHaveBeenCalled()
@@ -590,7 +621,7 @@ describe('allowances, fresh execution and partial progress', () => {
     const { api, account } = harness({ allowance: stage === 'approval' ? 0n : AMOUNT })
     account[stage === 'approval' ? 'approve' : 'sendTransaction'].mockResolvedValue({ fee: 1n })
     await expect(api.swidge(options)).rejects.toMatchObject({
-      name: 'FyndExecutionError', transactions: [], submissionUnknown: true
+      name: 'FyndExecutionError', reason: 'BROADCAST_OUTCOME_UNKNOWN', transactions: [], submissionUnknown: true
     })
   })
 })
@@ -674,7 +705,8 @@ describe('requested fee caps', () => {
       return { finality: 'confirmed', success: true, fee: 10n }
     })
     await expect(api.swidge(options, { maxProtocolFeeBps: 10 })).rejects.toMatchObject({
-      transactions: [{ hash: hash(1) }], cause: { name: 'MaximumFeeExceededError' }
+      name: 'FyndExecutionError', reason: 'EXECUTION_FAILED', transactions: [{ hash: hash(1) }],
+      cause: { name: 'MaximumFeeExceededError', message: 'The quoted protocol fee exceeds its cap.' }
     })
     expect(account.sendTransaction).not.toHaveBeenCalled()
   })
@@ -864,11 +896,25 @@ describe('minimum output and signed deadline', () => {
   })
 
   it('signs again with a fresh deadline after approvals', async () => {
-    const { api, account, fetchMock } = harness({ allowance: 0n })
-    await api.swidge(options)
-    expect(quoteRequests(fetchMock).map(request => request.client_fee_params.receiver)).toEqual([SENDER, SENDER])
-    expect(account.signTypedData).toHaveBeenCalledTimes(2)
-    expect(account.signTypedData.mock.invocationCallOrder[1]).toBeGreaterThan(account.waitForTransaction.mock.invocationCallOrder[0])
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(1_900_000_000_000)
+    try {
+      const { api, account, state, fetchMock } = harness({ allowance: 0n })
+      account.waitForTransaction.mockImplementation(async () => {
+        vi.setSystemTime(1_900_000_030_000)
+        state.allowance = AMOUNT
+        return { finality: 'confirmed', success: true, fee: 10n }
+      })
+      await api.swidge(options)
+      expect(quoteRequests(fetchMock).map(request => request.client_fee_params)).toEqual([
+        { bps: 0, receiver: SENDER, max_contribution: '0', deadline: 1_900_000_120, signature: '0x' },
+        { bps: 0, receiver: SENDER, max_contribution: '0', deadline: 1_900_000_150, signature: '0x' }
+      ])
+      expect(account.signTypedData.mock.calls.map(([typed]) => typed.message.deadline)).toEqual([1_900_000_120n, 1_900_000_150n])
+      expect(account.signTypedData.mock.invocationCallOrder[1]).toBeGreaterThan(account.waitForTransaction.mock.invocationCallOrder[0])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('neither requests client-fee parameters nor signs for quotes', async () => {
