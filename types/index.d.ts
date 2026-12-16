@@ -1,4 +1,11 @@
 export { FyndExecutionError } from "./src/errors.js";
+export type Chain = import("./src/router.js").Chain;
+export type SwidgeStatusOptions = import("@tetherto/wdk-wallet/protocols").SwidgeStatusOptions;
+export type SwidgeStatusResult = import("@tetherto/wdk-wallet/protocols").SwidgeStatusResult;
+export type SwidgeStatus = import("@tetherto/wdk-wallet/protocols").SwidgeStatus;
+export type SwidgeSupportedChain = import("@tetherto/wdk-wallet/protocols").SwidgeSupportedChain;
+export type SwidgeSupportedToken = import("@tetherto/wdk-wallet/protocols").SwidgeSupportedToken;
+export type SwidgeSupportedTokensOptions = import("@tetherto/wdk-wallet/protocols").SwidgeSupportedTokensOptions;
 export type ISwidgeProtocol = import("@tetherto/wdk-wallet/protocols").ISwidgeProtocol;
 export type FyndConfig = import("./src/fynd-swidge.js").FyndConfig;
 export type FyndSwidgeQuote = import("./src/fynd-swidge.js").FyndSwidgeQuote;
@@ -10,3 +17,5 @@ export type SwidgeQuote = import("@tetherto/wdk-wallet/protocols").SwidgeQuote;
 export type SwidgeResult = import("@tetherto/wdk-wallet/protocols").SwidgeResult;
 export type SwidgeTransaction = import("@tetherto/wdk-wallet/protocols").SwidgeTransaction;
 export { default, default as FyndSwidgeProtocol } from "./src/fynd-swidge.js";
+export { DisposalError, InvalidTokenError, MaximumFeeExceededError, NoSuchElementError, ProviderError, ProviderRequiredError, ValueError } from "@tetherto/wdk-wallet";
+export { AccountRequiredError, ReadOnlyAccountRequiredError, SwidgeError, SwidgeErrorReason, SwidgeProtocol } from "@tetherto/wdk-wallet/protocols";

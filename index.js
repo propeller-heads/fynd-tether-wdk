@@ -14,6 +14,15 @@
 
 export { default, default as FyndSwidgeProtocol } from './src/fynd-swidge.js'
 export { FyndExecutionError } from './src/errors.js'
+export { DisposalError, InvalidTokenError, MaximumFeeExceededError, NoSuchElementError, ProviderError, ProviderRequiredError, ValueError } from '@tetherto/wdk-wallet'
+export { AccountRequiredError, ReadOnlyAccountRequiredError, SwidgeError, SwidgeErrorReason, SwidgeProtocol } from '@tetherto/wdk-wallet/protocols'
+/** @typedef {import('./src/router.js').Chain} Chain */
+/** @typedef {import('@tetherto/wdk-wallet/protocols').SwidgeStatusOptions} SwidgeStatusOptions */
+/** @typedef {import('@tetherto/wdk-wallet/protocols').SwidgeStatusResult} SwidgeStatusResult */
+/** @typedef {import('@tetherto/wdk-wallet/protocols').SwidgeStatus} SwidgeStatus */
+/** @typedef {import('@tetherto/wdk-wallet/protocols').SwidgeSupportedChain} SwidgeSupportedChain */
+/** @typedef {import('@tetherto/wdk-wallet/protocols').SwidgeSupportedToken} SwidgeSupportedToken */
+/** @typedef {import('@tetherto/wdk-wallet/protocols').SwidgeSupportedTokensOptions} SwidgeSupportedTokensOptions */
 /** @typedef {import('@tetherto/wdk-wallet/protocols').ISwidgeProtocol} ISwidgeProtocol */
 /** @typedef {import('./src/fynd-swidge.js').FyndConfig} FyndConfig */
 /** @typedef {import('./src/fynd-swidge.js').FyndSwidgeQuote} FyndSwidgeQuote */

@@ -59,8 +59,8 @@ cp .env.example .env
 Install `@tetherto/wdk` and `@tetherto/wdk-wallet-evm` in your app alongside it.
 
 - **Node.js:** 22 or newer resolves the `default` export, `index.js`. It uses the global `fetch`, `AbortController` and `URL`.
-- **Bare:** 1.37 or newer resolves the `bare` export, `bare.js`. That file installs `bare-node-runtime` globals and loads the module with `bare-node-runtime/imports`. The floor comes from `bare-realm` and `bare-type`, which a fresh install resolves with `engines.bare >=1.37.0`. If your Bare app imports `ethers` or WDK itself, load your code with the same import map: `import 'bare-node-runtime/global'` and then `import './app.js' with { imports: 'bare-node-runtime/imports' }`. List `bare-node-runtime` in your app's own dependencies to import it; pnpm does not expose a package's dependencies to your app. Tests run register, `getSwidgeProtocol` and `swidge` with `bare` 1.38.0 from the packed package.
-- **Bundlers:** bundle for Bare with the `bare` condition and for Node with `default`, and keep `bare-node-runtime` and its `imports` map in a Bare bundle. Bundled builds are untested; the tests load the package unbundled.
+- **Bare:** 1.37 or newer resolves the `bare` export, `bare.js`. That file installs `bare-wdk-runtime` globals and loads the module with `bare-wdk-runtime/imports`. If your Bare app imports `ethers` or WDK itself, load your code with the same import map: `import 'bare-wdk-runtime/global'` and then `import './app.js' with { imports: 'bare-wdk-runtime/imports' }`. List `bare-wdk-runtime` in your app's own dependencies to import it; pnpm does not expose a package's dependencies to your app. Tests run register, `getSwidgeProtocol` and `swidge` with `bare` 1.38.0 from the packed package.
+- **Bundlers:** bundle for Bare with the `bare` condition and for Node with `default`, and keep `bare-wdk-runtime` and its `imports` map in a Bare bundle. Bundled builds are untested; the tests load the package unbundled.
 
 ## Configure
 
@@ -89,7 +89,7 @@ Run Fynd yourself with the [self-host quickstart](https://github.com/propeller-h
 
 ## Use
 
-Fill `.env`, save this as `wallet.mjs` in the package directory, then run the commands below. The default action quotes. Execution spends funds and requires `MIN_AMOUNT_OUT`, in output-token base units. For status, set `SWAP_ID` to the returned hash.
+Fill `.env`, save this as `wallet.mjs` in the package directory, then run the commands below. The default action quotes 10 USD₮ for USDC on Ethereum. Keep ETH for gas. Execution spends funds and requires `MIN_AMOUNT_OUT`, in output-token base units. For status, set `SWAP_ID` to the returned hash.
 
 ```js
 import WDK from '@tetherto/wdk'
@@ -191,11 +191,11 @@ Same-chain swaps have no bridge fee, and the legacy `bridge`/`quoteBridge` helpe
 
 `networkFeeComplete` is true only for a Tycho-targeted swap with an account, no pending approval and a successful WDK estimate on Ethereum, BNB Smart Chain, Polygon or Arc. Base, Arbitrum, Unichain, Robinhood Chain and Elysium also charge for parent-chain data, so their estimates never count as complete. JIT swaps always report `false`: the expected fee covers the quoted route, not a builder's replacement, so they reject `maxNetworkFeeBps` with `FEE_ESTIMATE_UNAVAILABLE`. WDK's separate `transactionMaxFee` checks the padded transaction's maximum cost. Without a WDK estimate, Fynd's gas × gas price is an indicative fallback; an omitted network fee means unknown cost, not zero.
 
-Caps apply only to execution. The protocol cap compares the router fee with gross output. The network cap needs a complete estimate as above; it compares cost with the native input or an input-to-native valuation quote, and otherwise rejects before any write. Per-call caps override constructor values; `undefined` inherits, and zero remains active.
+Caps apply only to execution. The protocol cap compares the router fee with gross output. The network cap requires a complete estimate. It checks gas limit × maximum gas price against the native input or an input-to-native valuation quote, then sends those same gas bounds to the wallet. Per-call caps override constructor values; `undefined` inherits, and zero remains active.
 
 Execution approves the validated contract the quote sends to. For a JIT-targeted quote, it first checks for an `estimateGas`-capable account provider. It skips sufficient allowance, otherwise approves the exact input, resetting nonzero insufficient Ethereum USDT allowance first. It confirms approvals before requoting. In JIT mode, if that requote switches to the other router and needs allowance, the module approves it and requotes once more. Any further allowance shortage, or insufficient allowance for the router just approved, stops with `APPROVAL_FAILED`. **A later quote, cap, minimum or slippage failure can leave approvals active and gas spent.** Confirmed approval fees are added to the result's network fee.
 
-Persist returned transaction hashes. `FyndExecutionError` exposes `stage`, `transactions`, `submissionUnknown`, `cause` and `reason`: the cause's Swidge reason (such as `APPROVAL_FAILED`, or `INSUFFICIENT_BALANCE` when the wallet lacks funds), or `undefined`. `stage` is one of `approval`, `allowance reset`, `approval confirmation`, `quote refresh` or `swap submission`. If submission is unknown, reconcile wallet history before resubmitting. When WDK rejects the first transaction before broadcasting it (`ProviderRequiredError`, `ValueError` or `MaximumFeeExceededError`), `swidge` rethrows WDK's error unchanged, because nothing was sent. When the wallet's simulation rejects a transaction (a revert or insufficient funds), `swidge` throws `FyndExecutionError` with `submissionUnknown: false`.
+Persist returned transaction hashes. `FyndExecutionError` exposes `stage`, `transactions`, `submissionUnknown`, `cause` and a nonempty `reason`. An uncertain submission has reason `BROADCAST_OUTCOME_UNKNOWN`. Otherwise the error preserves its Swidge reason, or reports `INSUFFICIENT_BALANCE`, `EXECUTION_REVERTED`, `APPROVAL_TIMEOUT`, `PROVIDER_ERROR` or `EXECUTION_FAILED`. `stage` is one of `approval`, `allowance reset`, `approval confirmation`, `quote refresh` or `swap submission`. If submission is unknown, reconcile wallet history before resubmitting. When WDK rejects the first transaction before broadcasting it (`ProviderRequiredError`, `ValueError` or `MaximumFeeExceededError`), `swidge` rethrows WDK's error unchanged, because nothing was sent. When the wallet's simulation rejects a transaction (a revert or insufficient funds), `swidge` throws `FyndExecutionError` with `submissionUnknown: false`.
 
 Run one execution per account at a time. WDK takes each nonce from the pending transaction count, so the module refuses a second `swidge` from the same chain and address until the first returns. Other code sending from that account meanwhile can still reuse a nonce.
 
@@ -215,6 +215,7 @@ Replacement tracking belongs to the wallet. A supplied hash is not checked to be
 | --- | --- | --- |
 | `ValueError` | Invalid configuration or options, missing `minAmountOut` for execution, delegated account, or WDK rejected the transaction before sending it. | Fix the input. Use an ordinary EVM account for execution. |
 | `InvalidTokenError` | A token is not an EVM address or the native address, or `fromToken` is not an ERC-20 token on this chain. | Use a token from `getSupportedTokens()`. |
+| `ReadOnlyAccountRequiredError` | No account or `quoteSender` for a quote. | Connect a wallet or set `quoteSender`. |
 | `AccountRequiredError` | `swidge` without a full EVM account that can sign typed data. | Register the protocol on a full WDK EVM account. |
 | `ProviderRequiredError` | Status lookup without an account, or the account has no provider. | Connect the WDK wallet to an RPC provider. |
 | `MaximumFeeExceededError` | A quoted fee exceeds its cap, or the transaction exceeds the account's `transactionMaxFee`. Nothing was sent. | Raise the cap, or retry later or with a different amount. |
@@ -230,7 +231,7 @@ Replacement tracking belongs to the wallet. A supplied hash is not checked to be
 | `INSUFFICIENT_LIQUIDITY` | Fynd's routes cannot fill the amount. | Try a smaller amount. |
 | `UNSUPPORTED_ROUTER` | Without `jitRouter: true`, Fynd sent the swap to FyndJITRouter because the hosted API key is enrolled in InBlock. | Set `jitRouter: true`, or use a key that is not enrolled. |
 | `FEE_ESTIMATE_UNAVAILABLE` | A network cap was requested, but the full network cost cannot be estimated (as for every FyndJITRouter swap), or a FyndJITRouter swap's account exposes no provider to estimate its gas limit. | Approve first, use Ethereum, BNB Smart Chain, Polygon or Arc, or omit the network cap. For JIT, use a WDK EVM account connected to an RPC provider. |
-| `APPROVAL_FAILED` | An approval reverted, was dropped, or left the allowance short. Arrives as `FyndExecutionError`. An approval that times out also arrives as `FyndExecutionError` at stage `approval confirmation`, with `reason` undefined. | Check the approval hash in `transactions`, then retry. |
+| `APPROVAL_FAILED` | An approval reverted, was dropped, or left the allowance short. Arrives as `FyndExecutionError`. An approval that times out also arrives as `FyndExecutionError` at stage `approval confirmation`, with reason `APPROVAL_TIMEOUT`. | Check the approval hash in `transactions`, then retry. |
 | `EXECUTION_IN_PROGRESS` | Another `swidge` from this account is still running. | Wait for it to return. |
 
 The last six reasons are not `SwidgeErrorReason` values yet; they are proposed to WDK. Unrecognized wallet errors propagate unchanged. Messages are not stable contracts. See [compatibility](docs/compatibility.md) for WDK and router details.

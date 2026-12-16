@@ -1,8 +1,5 @@
 /**
- * Execution failure with transaction progress for reconciliation. `reason` is the cause's
- * Swidge reason (a `SwidgeErrorReason` value or a reason proposed to WDK, such as
- * `APPROVAL_FAILED`), `INSUFFICIENT_BALANCE` for an ethers `INSUFFICIENT_FUNDS` cause, or
- * `undefined`.
+ * Execution failure with a reason, the original cause and transaction progress for reconciliation.
  */
 export class FyndExecutionError extends SwidgeError {
     /**

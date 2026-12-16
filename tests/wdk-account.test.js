@@ -250,7 +250,7 @@ describe('published WDK account against local fixture contracts', () => {
     const nonce = await provider.getTransactionCount(sender)
     let failure
     try { await protocol.swidge(options({ minAmountOut: 995_000n })) } catch (error) { failure = error }
-    expect(failure).toBeDefined()
+    expect(failure).toMatchObject({ name: 'FyndExecutionError', stage: 'quote refresh', reason: 'SLIPPAGE_TOO_HIGH' })
     expect(failure.transactions.map(tx => tx.type)).toEqual(['approval'])
     expect(failure.submissionUnknown).toBe(false)
     expect((await account.getTransaction(failure.transactions[0].hash)).success).toBe(true)
@@ -297,6 +297,9 @@ describe('published WDK account against local fixture contracts', () => {
     expect(result.transactions.map(tx => tx.type)).toEqual(['source'])
     expect(quoteCalls.map(call => call.encoded)).toEqual([true, false])
     expect(quoteCalls[1].order).toMatchObject({ token_in: inputToken, token_out: ZeroAddress, amount: inputAmount.toString() })
+    const signed = await provider.getTransaction(result.hash)
+    expect(signed.gasLimit * signed.maxFeePerGas).toBe(result.fees[0].amount)
+    expect(result.fees[0].amount).toBeLessThanOrEqual(10n ** 16n) // 100 bps of the 1 ETH valuation
     await wait(result.hash)
     expect(await provider.getTransactionCount(sender)).toBe(nonce + 1)
     expect(await new Contract(outputToken, tokenAbi, provider).balanceOf(recipient)).toBe(grossOutput)

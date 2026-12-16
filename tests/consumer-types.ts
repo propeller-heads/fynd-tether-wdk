@@ -5,10 +5,12 @@ import Wallet, { WalletAccountEvm, WalletAccountReadOnlyEvm } from '@tetherto/wd
 import Fynd, {
   FyndExecutionError, FyndSwidgeProtocol, type FyndConfig, type FyndExecutionStage, type FyndSwidgeQuote,
   type FyndSwidgeResult, type ISwidgeProtocol, type SwidgeOptions, type SwidgeProtocolConfig, type SwidgeQuote,
-  type SwidgeResult, type SwidgeTransaction
+  type SwidgeResult, type SwidgeTransaction, type Chain, type SwidgeStatusOptions, type SwidgeStatusResult,
+  type SwidgeStatus, type SwidgeSupportedChain, type SwidgeSupportedToken, type SwidgeSupportedTokensOptions
 } from '@propellerheads/wdk-protocol-swidge-fynd'
 
-const config: FyndConfig = { chainId: 1, quoteSender: '0x1111111111111111111111111111111111111111', deadlineSeconds: 300 }
+const chainId: Chain['id'] = 1
+const config: FyndConfig = { chainId, quoteSender: '0x1111111111111111111111111111111111111111', deadlineSeconds: 300 }
 const selfHosted: FyndConfig = { chainId: 8453, selfHostedUrl: 'http://localhost:3000' }
 new Fynd(undefined, { ...config, jitRouter: true })
 // @ts-expect-error JIT mode is a boolean opt-in.
@@ -36,13 +38,17 @@ wdk.registerProtocol('ethereum', 'fynd', Fynd, config)
 wdk.registerWallet('ethereum', Wallet, { chainId: 1 })
 const swap: SwidgeOptions = { fromToken: '0x0000000000000000000000000000000000000000', toToken: '0xdAC17F958D2ee523a2206206994597C13D831ec7', fromTokenAmount: 1n }
 const caps: SwidgeProtocolConfig = { maxProtocolFeeBps: 10 }
-async function useResults (fynd: FyndSwidgeProtocol): Promise<void> {
+async function useResults (fynd: FyndSwidgeProtocol, hints: SwidgeStatusOptions, filters: SwidgeSupportedTokensOptions): Promise<void> {
   const quote: FyndSwidgeQuote = await fynd.quoteSwidge(swap)
   const base: SwidgeQuote = quote
   const result: FyndSwidgeResult = await fynd.swidge({ ...swap, minAmountOut: 1n }, caps)
   const plain: SwidgeResult = result
   const firstTransaction: SwidgeTransaction | undefined = result.transactions?.[0]
-  void [quote.networkFeeComplete, base, plain, firstTransaction]
+  const receipt: SwidgeStatusResult = await fynd.getSwidgeStatus(result.id, hints)
+  const status: SwidgeStatus = receipt.status
+  const chains: SwidgeSupportedChain[] = await fynd.getSupportedChains()
+  const tokens: SwidgeSupportedToken[] = await fynd.getSupportedTokens(filters)
+  void [quote.networkFeeComplete, base, plain, firstTransaction, status, chains, tokens]
 }
 function stageOf (error: unknown): FyndExecutionStage | undefined {
   return error instanceof FyndExecutionError ? error.stage : undefined

@@ -18,6 +18,7 @@ const routerNative = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
 const placeholder = '0x' + '00'.repeat(65)
 const deadline = 1_900_000_000n
 const clientFee = { receiver: sender, deadline }
+const invalidTransaction = message => expect.objectContaining({ name: 'ProviderError', reason: 'INTERNAL_SERVER_ERROR', message: expect.stringMatching(message) })
 
 function fixture (method = 'singleSwap', overrides = {}, chain = CHAINS.ethereum) {
   const intent = {
@@ -63,15 +64,15 @@ describe('router call validation', () => {
   it.each(Object.values(CHAINS).filter(chain => chain.id !== 1))('uses the $name router only on its chain', chain => {
     const test = fixture('singleSwap', {}, chain)
     expect(validate(test).to).toBe(chain.router)
-    expect(() => validateTransaction(test.quote, test.request, CHAINS.ethereum)).toThrow(/router/)
+    expect(() => validateTransaction(test.quote, test.request, CHAINS.ethereum)).toThrow(invalidTransaction(/router/))
   })
 
   it('accepts the FyndJITRouter destination only in JIT router mode on Ethereum', () => {
     const test = fixture('splitSwap')
     test.quote.transaction.to = '0x7E67F82476BB4BD4C5078F63E5A588DFD9CDD91E'
-    expect(() => validate(test)).toThrow(/jitRouter: true/)
+    expect(() => validate(test)).toThrow(expect.objectContaining({ name: 'SwidgeError', reason: 'UNSUPPORTED_ROUTER' }))
     expect(validate(test, undefined, true).to).toBe('0x7e67f82476bb4bd4c5078f63e5a588dfd9cdd91e')
-    expect(() => validateTransaction(test.quote, test.request, CHAINS.base, undefined, true)).toThrow(/router or recipient/)
+    expect(() => validateTransaction(test.quote, test.request, CHAINS.base, undefined, true)).toThrow(invalidTransaction(/router or recipient/))
   })
 
   it('returns only the transaction fields that WDK should sign', () => {
@@ -87,7 +88,7 @@ describe('router call validation', () => {
     test.quote.transaction.value = test.request.amountIn
     expect(validate(test).value).toBe(test.request.amountIn)
     test.quote.transaction.value--
-    expect(() => validate(test)).toThrow(/native value/)
+    expect(() => validate(test)).toThrow(invalidTransaction(/native value/))
   })
 
   it('accepts native output and never sends native value for ERC20 input', () => {
@@ -95,21 +96,21 @@ describe('router call validation', () => {
     test.request.tokenOut = routerNative
     expect(validate(test).value).toBe(0n)
     test.quote.transaction.value = 1n
-    expect(() => validate(test)).toThrow(/native value/)
+    expect(() => validate(test)).toThrow(invalidTransaction(/native value/))
   })
 
   it.each([
     ['amountIn', 1n], ['tokenIn', usdc], ['tokenOut', weth],
     ['expectedAmountOut', 1_999_999_999n], ['minAmountOut', 1_989_999_999n], ['receiver', usdc]
   ])('rejects mismatching %s before signing', (field, value) => {
-    expect(() => validate(fixture('singleSwap', { [field]: value }))).toThrow(/calldata does not match/)
+    expect(() => validate(fixture('singleSwap', { [field]: value }))).toThrow(invalidTransaction(/calldata does not match/))
   })
 
   it('does not accept the zero-address token in router calldata', () => {
     const test = fixture('singleSwap', { tokenIn: ZeroAddress })
     test.request.tokenIn = ZeroAddress
     test.quote.transaction.value = test.request.amountIn
-    expect(() => validate(test)).toThrow(/calldata does not match/)
+    expect(() => validate(test)).toThrow(invalidTransaction(/calldata does not match/))
   })
 
   it.each([
@@ -118,20 +119,20 @@ describe('router call validation', () => {
   ])('rejects %s as recipient', (_name, recipient) => {
     const test = fixture('singleSwap', { receiver: recipient })
     test.request.recipient = recipient
-    expect(() => validate(test)).toThrow(/recipient/)
+    expect(() => validate(test)).toThrow(invalidTransaction(/recipient/))
   })
 
   it('rejects the zero recipient', () => {
     const test = fixture('singleSwap', { receiver: ZeroAddress })
     test.request.recipient = ZeroAddress
-    expect(() => validate(test)).toThrow(/recipient/)
+    expect(() => validate(test)).toThrow(invalidTransaction(/recipient/))
   })
 
   it.each([
     [1n, ZeroAddress, 0n, MaxUint256, '0x'],
     [0n, ZeroAddress, 1n, MaxUint256, '0x']
   ])('rejects a nonzero client fee in quotes %#', (...clientFeeParams) => {
-    expect(() => validate(fixture('singleSwap', { clientFeeParams }))).toThrow(/client fee or signing/)
+    expect(() => validate(fixture('singleSwap', { clientFeeParams }))).toThrow(invalidTransaction(/client fee or signing/))
   })
 
   it('accepts quote calldata with server-chosen zero-fee parameters, which is never sent', () => {
@@ -152,7 +153,7 @@ describe('router call validation', () => {
     ['a short placeholder', { clientFeeParams: [0n, sender, 0n, deadline, '0x'] }],
     ['a nonzero fee', { clientFeeParams: [1n, sender, 0n, deadline, placeholder] }]
   ])('rejects execution calldata with %s', (_name, overrides) => {
-    expect(() => validate(fixture('singleSwap', overrides), clientFee)).toThrow(/client fee or signing/)
+    expect(() => validate(fixture('singleSwap', overrides), clientFee)).toThrow(invalidTransaction(/client fee or signing/))
   })
 
 
@@ -161,13 +162,13 @@ describe('router call validation', () => {
   ])('rejects inconsistent quote %s', (field, value) => {
     const test = fixture()
     test.quote[field] = value
-    expect(() => validate(test)).toThrow(/quote amounts or unsupported client fee/)
+    expect(() => validate(test)).toThrow(invalidTransaction(/quote amounts or unsupported client fee/))
   })
 
   it.each(['0x', '0x123', '0x00000000', '0x631eecea', '0x0c1a0ee7', '0xgg123456'])('rejects unusable calldata %s', data => {
     const test = fixture()
     test.quote.transaction.data = data
-    expect(() => validate(test)).toThrow(/calldata|unsupported router method/)
+    expect(() => validate(test)).toThrow(invalidTransaction(/calldata|unsupported router method/))
   })
 
   it('reports invalid calldata with a safe WDK reason', () => {
@@ -185,12 +186,12 @@ describe('router call validation', () => {
   it('rejects an invalid destination address', () => {
     const test = fixture()
     test.quote.transaction.to = 'broken'
-    expect(() => validate(test)).toThrow(/address/)
+    expect(() => validate(test)).toThrow(invalidTransaction(/address/))
   })
 
   it('rejects empty routes and split routes with no token graph', () => {
-    expect(() => validate(fixture('singleSwap', { swaps: '0x' }))).toThrow(/route/)
-    expect(() => validate(fixture('splitSwap', { nTokens: 0n }))).toThrow(/route/)
+    expect(() => validate(fixture('singleSwap', { swaps: '0x' }))).toThrow(invalidTransaction(/route/))
+    expect(() => validate(fixture('splitSwap', { nTokens: 0n }))).toThrow(invalidTransaction(/route/))
   })
 })
 
@@ -246,8 +247,9 @@ describe('client-fee signing', () => {
     const typed = clientFeeTypedData(transaction, CHAINS.ethereum)
     const signature = await wallet.signTypedData(typed.domain, typed.types, typed.message)
     const signed = insertSignature(transaction, test.offset, signature)
-    expect(signed.data).toHaveLength(transaction.data.length)
-    expect(signed.data.endsWith('66796e64')).toBe(true)
+    const expectedSignature = '0x5cab0c22f736889f105b82630e30ae459a5975e06aadf032a33263aa85a2478e724b0bda1370d0b7a6ad6b78cccdb20f4e911d7af54a2b82959a86e0b0c47e111c'
+    expect(signed.data).toBe(abi.encodeFunctionData('singleSwap', [10n ** 18n, weth, usdc, 2_000_000_000n, 1_990_000_000n,
+      sender, [0n, signer.receiver, 0n, deadline, expectedSignature], '0x1234']) + '66796e64')
     const decoded = abi.parseTransaction({ data: signed.data }).args
     expect(decoded.clientFeeParams[4]).toBe(signature.toLowerCase())
     expect(verifyTypedData(typed.domain, typed.types, typed.message, decoded.clientFeeParams[4])).toBe(wallet.address)
@@ -260,11 +262,11 @@ describe('client-fee signing', () => {
   ])('rejects %s', (_name, offsetOf) => {
     const test = owned()
     const transaction = validate(test, signer)
-    expect(() => insertSignature(transaction, offsetOf(test), '0x' + 'ab'.repeat(65))).toThrow(/signature offset/)
+    expect(() => insertSignature(transaction, offsetOf(test), '0x' + 'ab'.repeat(65))).toThrow(invalidTransaction(/signature offset/))
   })
 
   it.each([undefined, '0x', '0x' + 'ab'.repeat(64), '0x' + 'zz'.repeat(65)])('rejects wallet signature %s', signature => {
     const test = owned()
-    expect(() => insertSignature(validate(test, signer), test.offset, signature)).toThrow(/WDK returned an invalid client-fee signature/)
+    expect(() => insertSignature(validate(test, signer), test.offset, signature)).toThrow(expect.objectContaining({ name: 'ValueError', message: 'WDK returned an invalid client-fee signature.' }))
   })
 })

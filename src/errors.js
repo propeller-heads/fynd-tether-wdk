@@ -21,18 +21,19 @@ import { SwidgeError, SwidgeErrorReason } from '@tetherto/wdk-wallet/protocols'
  * @typedef {'approval' | 'allowance reset' | 'approval confirmation' | 'quote refresh' | 'swap submission'} FyndExecutionStage
  */
 
-/** @param {unknown} cause @returns {string | undefined} */
-function swidgeReason (cause) {
+/** @param {FyndExecutionStage} stage @param {boolean} submissionUnknown @param {unknown} cause */
+function swidgeReason (stage, submissionUnknown, cause) {
+  if (submissionUnknown) return 'BROADCAST_OUTCOME_UNKNOWN'
   if (cause instanceof SwidgeError) return cause.reason
   if (isError(cause, 'INSUFFICIENT_FUNDS')) return SwidgeErrorReason.INSUFFICIENT_BALANCE
-  return undefined
+  if (isError(cause, 'CALL_EXCEPTION') && cause.data != null) return 'EXECUTION_REVERTED'
+  if (stage === 'approval confirmation' && cause instanceof Error && cause.name === 'TimeoutError') return 'APPROVAL_TIMEOUT'
+  if (cause instanceof Error && cause.name === 'ProviderError') return 'PROVIDER_ERROR'
+  return 'EXECUTION_FAILED'
 }
 
 /**
- * Execution failure with transaction progress for reconciliation. `reason` is the cause's
- * Swidge reason (a `SwidgeErrorReason` value or a reason proposed to WDK, such as
- * `APPROVAL_FAILED`), `INSUFFICIENT_BALANCE` for an ethers `INSUFFICIENT_FUNDS` cause, or
- * `undefined`.
+ * Execution failure with a reason, the original cause and transaction progress for reconciliation.
  */
 export class FyndExecutionError extends SwidgeError {
   /**
@@ -43,7 +44,7 @@ export class FyndExecutionError extends SwidgeError {
    */
   constructor (stage, transactions, submissionUnknown, cause) {
     super(`Fynd execution stopped during ${stage}; inspect transaction progress before retrying.`, {
-      reason: /** @type {string} */ (swidgeReason(cause)), cause
+      reason: swidgeReason(stage, submissionUnknown, cause), cause
     })
     this.name = 'FyndExecutionError'
     /** @type {FyndExecutionStage} */

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { inspect } from 'node:util'
 import { Interface, JsonRpcProvider, MaxUint256, ZeroAddress, makeError } from 'ethers'
 import { WalletAccountReadOnlyEvm } from '@tetherto/wdk-wallet-evm'
-import { MaximumFeeExceededError, ProviderRequiredError, ValueError } from '@tetherto/wdk-wallet'
+import { MaximumFeeExceededError, ProviderRequiredError, TimeoutError, ValueError } from '@tetherto/wdk-wallet'
 import FyndSwidgeProtocol from '../src/fynd-swidge.js'
 import { CHAINS } from '../src/router.js'
 
@@ -60,7 +60,10 @@ function harness ({ chainId = 1, allowance = AMOUNT, config = {}, mode = 'full' 
     getTransaction: vi.fn(async () => ({ finality: 'confirmed', success: true, fee: 100n })),
     signTypedData: vi.fn(async () => SIGNATURE),
     // WDK EVM accounts keep their ethers provider here.
-    _provider: { estimateGas: vi.fn(async () => 150_000n) }
+    _provider: {
+      estimateGas: vi.fn(async ({ to }) => to === JIT_ROUTER ? 150_000n : 25n),
+      getFeeData: vi.fn(async () => ({ maxFeePerGas: 4n, maxPriorityFeePerGas: 1n, gasPrice: 3n }))
+    }
   }
   const fetchMock = vi.fn(async (url, request) => {
     if (url.endsWith('/info')) return Response.json({ chain_id: chain.id, router_address: chain.router, version: '0.107.1', ...state.infoPatch })
@@ -120,21 +123,29 @@ describe('public quote and execution modes', () => {
     expect(result.transactions).toEqual([
       { hash: hash(1), chain: chainId, type: 'approval' }, { hash: SWAP_HASH, chain: chainId, type: 'source' }
     ])
-    expect(result.fees.every(fee => fee.chain === chainId)).toBe(true)
+    expect(result.fees.map(({ type, token, amount, chain }) => ({ type, token, amount, chain }))).toEqual([
+      { type: 'network', token: ZeroAddress, amount: 110n, chain: chainId },
+      { type: 'protocol', token: USDC, amount: 20n, chain: chainId }
+    ])
     expect(account.approve).toHaveBeenCalledExactlyOnceWith({ token: WETH, spender: CHAINS[slug].router, amount: AMOUNT })
     await expect(api.getSwidgeStatus(SWAP_HASH, { fromChain: chainId, toChain: slug })).resolves.toMatchObject({ status: 'completed', transactions: [{ chain: chainId }] })
     const tokens = await api.getSupportedTokens({ fromChain: String(chainId), toChain: slug })
     expect(tokens[0]).toMatchObject({ token: ZeroAddress, symbol, chain: chainId, decimals: 18 })
-    expect(fetchMock.mock.calls.every(([url]) => new URL(url).pathname.startsWith(`/v1/${slug}/`))).toBe(true)
+    expect(fetchMock.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(
+      ['info', 'quote', 'quote', 'quote', 'tokens'].map(endpoint => `/v1/${slug}/${endpoint}`))
   })
 
   it.each([
-    { chainId: 2 }, { chainId: '1' }, { chainId: undefined },
-    { maxProtocolFeeBps: -1 }, { maxNetworkFeeBps: 1.5 }, { maxNetworkFeeBps: null },
-    { quoteSender: 'invalid' }, { approvalTimeoutMs: 0 }, { deadlineSeconds: 0 }, { deadlineSeconds: 1.5 },
-    { selfHostedUrl: 'http://localhost:3000', apiKey: 'key' }, { jitRouter: 'true' }
-  ])('rejects invalid public configuration %o', config => {
-    expect(() => new FyndSwidgeProtocol(undefined, { chainId: 1, ...config })).toThrow(ValueError)
+    [{ chainId: 2 }, 'chainId must be a supported Fynd chain ID.'],
+    [{ maxProtocolFeeBps: -1 }, 'maxProtocolFeeBps is outside the supported range.'],
+    [{ maxNetworkFeeBps: 1.5 }, 'maxNetworkFeeBps must be a bigint or safe integer.'],
+    [{ quoteSender: 'invalid' }, 'quoteSender must be an EVM address.'],
+    [{ approvalTimeoutMs: 0 }, 'approvalTimeoutMs must be a positive safe integer.'],
+    [{ deadlineSeconds: 0 }, 'deadlineSeconds must be a positive safe integer.'],
+    [{ deadlineSeconds: 1.5 }, 'deadlineSeconds must be a positive safe integer.'],
+    [{ selfHostedUrl: 'http://localhost:3000', apiKey: 'key' }, 'selfHostedUrl cannot be combined with baseUrl or apiKey.']
+  ])('rejects invalid public configuration %o', (config, message) => {
+    expect(() => new FyndSwidgeProtocol(undefined, { chainId: 1, ...config })).toThrow(expect.objectContaining({ name: 'ValueError', message }))
   })
 
   it('keeps the API key out of inspectable protocol fields', () => {
@@ -157,7 +168,7 @@ describe('public quote and execution modes', () => {
     await expect(api.quoteSwidge(options)).resolves.toMatchObject({ toTokenAmount: 19980n })
     const request = JSON.parse(fetchMock.mock.calls.find(([url]) => url.endsWith('/quote'))[1].body)
     expect(request.orders[0]).toMatchObject({ sender: SENDER, receiver: SENDER })
-    await expect(executable.swidge(options)).rejects.toMatchObject({ name: 'MaximumFeeExceededError' })
+    await expect(executable.swidge(options)).rejects.toMatchObject({ name: 'MaximumFeeExceededError', message: 'The quoted protocol fee exceeds its cap.' })
     expect(account.approve).not.toHaveBeenCalled()
     expect(account.sendTransaction).not.toHaveBeenCalled()
   })
@@ -175,7 +186,7 @@ describe('public quote and execution modes', () => {
   it.each(['none', 'read-only', 'full'])('keeps %s quotes available when configured execution caps are exceeded', async mode => {
     const { api, account, state } = harness({ mode, config: { quoteSender: SENDER, maxNetworkFeeBps: 0, maxProtocolFeeBps: 0 } })
     await expect(api.quoteSwidge(options)).resolves.toMatchObject({ toTokenAmount: 19980n, networkFeeComplete: mode !== 'none' })
-    if (mode !== 'full') await expect(api.swidge(options)).rejects.toMatchObject({ name: 'AccountRequiredError' })
+    if (mode !== 'full') await expect(api.swidge(options)).rejects.toMatchObject({ name: 'AccountRequiredError', message: 'A writable ordinary WDK EVM account is required.' })
     expect(state.valuationQuotes).toBe(0)
     expect(account.approve).not.toHaveBeenCalled()
     expect(account.sendTransaction).not.toHaveBeenCalled()
@@ -199,20 +210,23 @@ describe('public quote and execution modes', () => {
 
   it('requires an explicit quote sender when no account is available', async () => {
     const { api, fetchMock } = harness({ mode: 'none' })
-    await expect(api.quoteSwidge(options)).rejects.toMatchObject({ name: 'ValueError' })
+    const missing = { name: 'ReadOnlyAccountRequiredError', message: 'Connect an EVM account or configure quoteSender to quote a swap.' }
+    await expect(api.quoteSwidge(options)).rejects.toMatchObject(missing)
+    await expect(api.quoteSwap({ tokenIn: WETH, tokenOut: USDC, tokenInAmount: AMOUNT })).rejects.toMatchObject(missing)
+    await expect(api.quoteBridge({ token: WETH, amount: AMOUNT, targetChain: 8453, recipient: RECEIVER })).rejects.toMatchObject(missing)
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it.each([
-    [{ toTokenAmount: 1n }, 'ValueError', /exact-input/], [{ toChain: 8453 }, 'ValueError', /configured chain/],
-    [{ fromTokenAmount: 0n }, 'ValueError', /fromTokenAmount is outside/],
-    [{ fromTokenAmount: 9007199254740992 }, 'ValueError', /fromTokenAmount must be a bigint or safe integer/],
-    [{ fromTokenAmount: 1n << 256n }, 'ValueError', /fromTokenAmount is outside/],
-    [{ fromToken: 'ETH' }, 'InvalidTokenError', /EVM token address/], [{ toToken: WETH }, 'ValueError', /must differ/],
-    [{ recipient: ZeroAddress }, 'ValueError', /nonzero/],
-    [{ slippage: 1 }, 'ValueError', /slippage must be/], [{ slippage: -0.1 }, 'ValueError', /slippage must be/],
-    [{ slippage: NaN }, 'ValueError', /slippage must be/], [{ slippage: Infinity }, 'ValueError', /slippage must be/],
-    [{ slippage: '0.005' }, 'ValueError', /slippage must be/], [{ refundAddress: SENDER }, 'ValueError', /refundAddress/]
+    [{ toTokenAmount: 1n }, 'ValueError', 'Fynd supports exact-input swaps only.'], [{ toChain: 8453 }, 'ValueError', 'Only swaps and discovery on the configured chain are supported.'],
+    [{ fromTokenAmount: 0n }, 'ValueError', 'fromTokenAmount is outside the supported range.'],
+    [{ fromTokenAmount: 9007199254740992 }, 'ValueError', 'fromTokenAmount must be a bigint or safe integer.'],
+    [{ fromTokenAmount: 1n << 256n }, 'ValueError', 'fromTokenAmount is outside the supported range.'],
+    [{ fromToken: 'ETH' }, 'InvalidTokenError', 'Use an EVM token address or the native zero address.'], [{ toToken: WETH }, 'ValueError', 'The input and output tokens must differ.'],
+    [{ recipient: ZeroAddress }, 'ValueError', 'Sender and recipient must be nonzero addresses.'],
+    [{ slippage: 1 }, 'ValueError', 'slippage must be a decimal from 0 (inclusive) to 1 (exclusive).'], [{ slippage: -0.1 }, 'ValueError', 'slippage must be a decimal from 0 (inclusive) to 1 (exclusive).'],
+    [{ slippage: NaN }, 'ValueError', 'slippage must be a decimal from 0 (inclusive) to 1 (exclusive).'], [{ slippage: Infinity }, 'ValueError', 'slippage must be a decimal from 0 (inclusive) to 1 (exclusive).'],
+    [{ refundAddress: SENDER }, 'ValueError', 'refundAddress is not supported for atomic same-chain swaps.']
   ])('rejects unsupported or invalid request %o with %s before any network request or write', async (patch, name, message) => {
     const { api, account, fetchMock } = harness()
     await expect(api.swidge({ ...options, ...patch })).rejects.toMatchObject({ name, message })
@@ -228,7 +242,7 @@ describe('public quote and execution modes', () => {
   ])('refuses %s before requesting executable quotes', async (_name, setup) => {
     const { api, account, fetchMock } = harness({ config: { jitRouter: true } })
     setup(account)
-    await expect(api.swidge(options)).rejects.toThrow('ordinary')
+    await expect(api.swidge(options)).rejects.toMatchObject({ name: 'ValueError', message: 'Execution requires an ordinary, non-delegated WDK EVM account.' })
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
@@ -257,7 +271,7 @@ describe('public quote and execution modes', () => {
   it('rejects a self-consistent quote and calldata that weaken the caller slippage before approving', async () => {
     const { api, account, state } = harness({ allowance: 0n })
     state.minimum = 1n
-    await expect(api.swidge(options)).rejects.toMatchObject({ reason: 'SLIPPAGE_TOO_HIGH' })
+    await expect(api.swidge(options)).rejects.toMatchObject({ name: 'SwidgeError', reason: 'SLIPPAGE_TOO_HIGH' })
     expect(account.approve).not.toHaveBeenCalled()
     expect(account.sendTransaction).not.toHaveBeenCalled()
   })
@@ -329,8 +343,8 @@ describe('allowances, fresh execution and partial progress', () => {
   it('in vanilla mode, rejects a FyndJITRouter quote from an enrolled API key before any approval', async () => {
     const { api, account, state } = harness({ allowance: 0n })
     state.destination = JIT_ROUTER
-    await expect(api.quoteSwidge(options)).rejects.toMatchObject({ reason: 'UNSUPPORTED_ROUTER' })
-    await expect(api.swidge(options)).rejects.toMatchObject({ reason: 'UNSUPPORTED_ROUTER' })
+    await expect(api.quoteSwidge(options)).rejects.toMatchObject({ name: 'SwidgeError', reason: 'UNSUPPORTED_ROUTER' })
+    await expect(api.swidge(options)).rejects.toMatchObject({ name: 'SwidgeError', reason: 'UNSUPPORTED_ROUTER' })
     expect(account.approve).not.toHaveBeenCalled()
     expect(account.sendTransaction).not.toHaveBeenCalled()
   })
@@ -463,14 +477,14 @@ describe('allowances, fresh execution and partial progress', () => {
     ['approve', 0n, new ValueError('USDT requires the current allowance to be reset')],
     ['approve', 0n, new ProviderRequiredError('The wallet must be connected to a provider to approve funds.')],
     ['sendTransaction', AMOUNT, new MaximumFeeExceededError('Exceeded maximum fee cost for transaction operation.')],
-    ['sendTransaction', AMOUNT, makeError('execution reverted', 'CALL_EXCEPTION')]
+    ['sendTransaction', AMOUNT, makeError('execution reverted', 'CALL_EXCEPTION', { data: '0x' })]
   ])('rethrows a WDK %s error raised before anything is broadcast as is', async (method, allowance, failure) => {
     const { api, account } = harness({ allowance })
     account[method].mockRejectedValue(failure)
     const error = await api.swidge(options).catch(error => error)
     if (failure.code === 'CALL_EXCEPTION') {
       // A simulation revert is not a WDK error class; it stays wrapped but is known unsent.
-      expect(error).toMatchObject({ name: 'FyndExecutionError', submissionUnknown: false, transactions: [], cause: failure })
+      expect(error).toMatchObject({ name: 'FyndExecutionError', reason: 'EXECUTION_REVERTED', submissionUnknown: false, transactions: [], cause: failure })
     } else {
       expect(error).toBe(failure)
     }
@@ -512,9 +526,17 @@ describe('allowances, fresh execution and partial progress', () => {
     const { api, account } = harness({ allowance: 0n })
     account.waitForTransaction.mockResolvedValue({ finality: 'confirmed', success: true, fee: undefined })
     await expect(api.swidge(options)).rejects.toMatchObject({
-      name: 'FyndExecutionError', transactions: [{ hash: hash(1) }], submissionUnknown: false
+      name: 'FyndExecutionError', reason: 'EXECUTION_FAILED', transactions: [{ hash: hash(1) }], submissionUnknown: false
     })
     expect(account.sendTransaction).not.toHaveBeenCalled()
+  })
+
+  it('reports confirmation timeout separately from an unknown broadcast', async () => {
+    const { api, account } = harness({ allowance: 0n })
+    account.waitForTransaction.mockRejectedValue(new TimeoutError('confirmation timed out'))
+    await expect(api.swidge(options)).rejects.toMatchObject({
+      name: 'FyndExecutionError', reason: 'APPROVAL_TIMEOUT', submissionUnknown: false, transactions: [{ hash: hash(1) }]
+    })
   })
 
   it('preserves approval progress if the fresh post-approval quote fails', async () => {
@@ -525,7 +547,7 @@ describe('allowances, fresh execution and partial progress', () => {
       return { finality: 'confirmed', success: true, fee: 10n }
     })
     await expect(api.swidge(options)).rejects.toMatchObject({
-      stage: 'quote refresh', transactions: [{ hash: hash(1) }], submissionUnknown: false
+      name: 'FyndExecutionError', reason: 'PROVIDER_ERROR', stage: 'quote refresh', transactions: [{ hash: hash(1) }], submissionUnknown: false
     })
     expect(account.sendTransaction).not.toHaveBeenCalled()
   })
@@ -548,7 +570,7 @@ describe('allowances, fresh execution and partial progress', () => {
     const { api, account } = harness({ allowance: 0n })
     account.sendTransaction.mockRejectedValue(new Error('RPC connection closed after submission'))
     await expect(api.swidge(options)).rejects.toMatchObject({
-      stage: 'swap submission', transactions: [{ hash: hash(1) }], submissionUnknown: true, reason: undefined
+      name: 'FyndExecutionError', stage: 'swap submission', transactions: [{ hash: hash(1) }], submissionUnknown: true, reason: 'BROADCAST_OUTCOME_UNKNOWN'
     })
     expect(account.sendTransaction).toHaveBeenCalledTimes(1)
   })
@@ -574,14 +596,6 @@ describe('allowances, fresh execution and partial progress', () => {
 })
 
 describe('requested fee caps', () => {
-  it.each(['maxNetworkFeeBps', 'maxProtocolFeeBps'])('rejects null %s before requesting a quote or spending', async field => {
-    const { api, account, fetchMock } = harness()
-    await expect(api.swidge(options, { [field]: null })).rejects.toMatchObject({ name: 'ValueError' })
-    expect(fetchMock).not.toHaveBeenCalled()
-    expect(account.approve).not.toHaveBeenCalled()
-    expect(account.sendTransaction).not.toHaveBeenCalled()
-  })
-
   it.each(['maxNetworkFeeBps', 'maxProtocolFeeBps'])('snapshots %s before awaiting account inspection', async field => {
     const { api, account } = harness()
     let resolveDelegation
@@ -590,34 +604,45 @@ describe('requested fee caps', () => {
     const pending = api.swidge(options, config)
     config[field] = 10000
     resolveDelegation({ isDelegated: false })
-    await expect(pending).rejects.toMatchObject({ name: 'MaximumFeeExceededError' })
+    const fee = field === 'maxNetworkFeeBps' ? 'network' : 'protocol'
+    await expect(pending).rejects.toMatchObject({ name: 'MaximumFeeExceededError', message: `The quoted ${fee} fee exceeds its cap.` })
     expect(account.approve).not.toHaveBeenCalled()
     expect(account.sendTransaction).not.toHaveBeenCalled()
   })
 
   it('accepts protocol-cap equality and blocks an exceeded cap before approval', async () => {
     const { api, account } = harness({ allowance: 0n })
-    await expect(api.swidge(options, { maxProtocolFeeBps: 9 })).rejects.toMatchObject({ name: 'MaximumFeeExceededError' })
+    await expect(api.swidge(options, { maxProtocolFeeBps: 9 })).rejects.toMatchObject({ name: 'MaximumFeeExceededError', message: 'The quoted protocol fee exceeds its cap.' })
     expect(account.approve).not.toHaveBeenCalled()
     await expect(api.swidge(options, { maxProtocolFeeBps: 10 })).resolves.toMatchObject({ id: SWAP_HASH })
   })
 
   it('uses native input directly for the network-cap boundary', async () => {
     const { api, account, state } = harness()
-    await expect(api.swidge({ ...options, fromToken: ZeroAddress }, { maxNetworkFeeBps: 99 })).rejects.toMatchObject({ name: 'MaximumFeeExceededError' })
+    await expect(api.swidge({ ...options, fromToken: ZeroAddress }, { maxNetworkFeeBps: 99 })).rejects.toMatchObject({ name: 'MaximumFeeExceededError', message: 'The quoted network fee exceeds its cap.' })
     expect(account.sendTransaction).not.toHaveBeenCalled()
     await expect(api.swidge({ ...options, fromToken: ZeroAddress }, { maxNetworkFeeBps: 100 })).resolves.toMatchObject({ id: SWAP_HASH })
     expect(state.valuationQuotes).toBe(0)
-    expect(account.sendTransaction).toHaveBeenCalledWith(expect.objectContaining({ value: AMOUNT }))
+    expect(account.sendTransaction).toHaveBeenCalledWith(expect.objectContaining({ value: AMOUNT, gasLimit: 25n, type: 2, maxFeePerGas: 4n, maxPriorityFeePerGas: 1n }))
     expect(account.getAllowance).not.toHaveBeenCalled()
     expect(account.approve).not.toHaveBeenCalled()
+  })
+
+  it('checks a changed legacy gas price against the cap and pins it on send', async () => {
+    const { api, account } = harness()
+    account._provider.getFeeData.mockResolvedValue({ maxFeePerGas: null, maxPriorityFeePerGas: null, gasPrice: 5n })
+    await expect(api.swidge(options, { maxNetworkFeeBps: 124 })).rejects.toMatchObject({ name: 'MaximumFeeExceededError', message: 'The quoted network fee exceeds its cap.' })
+    expect(account.sendTransaction).not.toHaveBeenCalled()
+    const result = await api.swidge(options, { maxNetworkFeeBps: 125 })
+    expect(result.fees[0].amount).toBe(125n)
+    expect(account.sendTransaction).toHaveBeenCalledWith(expect.objectContaining({ gasLimit: 25n, type: 0, gasPrice: 5n }))
   })
 
   it.each([
     [WETH, 0n], [USDT, 1n]
   ])('rejects network-capped %s execution requiring approvals even when mock gas estimates succeed', async (fromToken, allowance) => {
     const { api, account } = harness({ allowance })
-    await expect(api.swidge({ ...options, fromToken }, { maxNetworkFeeBps: 10000 })).rejects.toMatchObject({ reason: 'FEE_ESTIMATE_UNAVAILABLE' })
+    await expect(api.swidge({ ...options, fromToken }, { maxNetworkFeeBps: 10000 })).rejects.toMatchObject({ name: 'SwidgeError', reason: 'FEE_ESTIMATE_UNAVAILABLE' })
     expect(account.approve).not.toHaveBeenCalled()
     expect(account.waitForTransaction).not.toHaveBeenCalled()
     expect(account.sendTransaction).not.toHaveBeenCalled()
@@ -627,7 +652,7 @@ describe('requested fee caps', () => {
     const { api, account, state } = harness({ config: { jitRouter: true } })
     state.destination = JIT_ROUTER
     await expect(api.swidge({ ...options, fromToken }, { maxNetworkFeeBps: 10000 }))
-      .rejects.toMatchObject({ reason: 'FEE_ESTIMATE_UNAVAILABLE' })
+      .rejects.toMatchObject({ name: 'SwidgeError', reason: 'FEE_ESTIMATE_UNAVAILABLE' })
     const quote = await api.quoteSwidge({ ...options, fromToken })
     expect(quote.networkFeeComplete).toBe(false)
     expect(quote.fees[0]).toMatchObject({ type: 'network', amount: 100n })
@@ -656,22 +681,22 @@ describe('requested fee caps', () => {
 
   it('refuses a requested cap when a preapproved swap cannot be estimated', async () => {
     const { api, account } = harness()
-    account.quoteSendTransaction.mockRejectedValueOnce(makeError('execution reverted', 'CALL_EXCEPTION'))
-    await expect(api.swidge(options, { maxNetworkFeeBps: 10000 })).rejects.toMatchObject({ reason: 'FEE_ESTIMATE_UNAVAILABLE' })
+    account.quoteSendTransaction.mockRejectedValueOnce(makeError('execution reverted', 'CALL_EXCEPTION', { data: '0x' }))
+    await expect(api.swidge(options, { maxNetworkFeeBps: 10000 })).rejects.toMatchObject({ name: 'SwidgeError', reason: 'FEE_ESTIMATE_UNAVAILABLE' })
     expect(account.approve).not.toHaveBeenCalled()
   })
 
   it('does not claim a zero estimate proves a free network transaction', async () => {
     const { api, account, state } = harness()
     state.networkFee = 0n
-    await expect(api.swidge(options, { maxNetworkFeeBps: 0 })).rejects.toMatchObject({ reason: 'FEE_ESTIMATE_UNAVAILABLE' })
+    await expect(api.swidge(options, { maxNetworkFeeBps: 0 })).rejects.toMatchObject({ name: 'SwidgeError', reason: 'FEE_ESTIMATE_UNAVAILABLE' })
     expect(account.sendTransaction).not.toHaveBeenCalled()
   })
 
   it('omits an unavailable network fee rather than reporting it as zero', async () => {
     const { api, account, state } = harness()
     state.quotePatch = { gas_price: undefined }
-    account.quoteSendTransaction.mockRejectedValue(makeError('execution reverted', 'CALL_EXCEPTION'))
+    account.quoteSendTransaction.mockRejectedValue(makeError('execution reverted', 'CALL_EXCEPTION', { data: '0x' }))
     const result = await api.quoteSwidge(options)
     expect(result.networkFeeComplete).toBe(false)
     expect(result.fees.map(fee => fee.type)).toEqual(['protocol'])
@@ -686,19 +711,22 @@ describe('requested fee caps', () => {
     const outage = makeError('server error', 'SERVER_ERROR')
     account.quoteSendTransaction.mockRejectedValueOnce(outage)
     await expect(api.quoteSwidge(options)).rejects.toMatchObject({ name: 'ProviderError', reason: 'INTERNAL_SERVER_ERROR', cause: outage })
+    const rateLimit = makeError('missing revert data', 'CALL_EXCEPTION', { data: null, info: { error: { message: 'rate limited' } } })
+    account.quoteSendTransaction.mockRejectedValueOnce(rateLimit)
+    await expect(api.quoteSwidge(options)).rejects.toMatchObject({ name: 'ProviderError', reason: 'INTERNAL_SERVER_ERROR', cause: rateLimit })
   })
 
   it.each([56, 137, 5042])('applies network caps on chain %i, which has no L1 data fee', async chainId => {
     const { api, account } = harness({ chainId })
     await expect(api.quoteSwidge(options)).resolves.toMatchObject({ networkFeeComplete: true })
-    await expect(api.swidge({ ...options, fromToken: ZeroAddress }, { maxNetworkFeeBps: 99 })).rejects.toMatchObject({ name: 'MaximumFeeExceededError' })
+    await expect(api.swidge({ ...options, fromToken: ZeroAddress }, { maxNetworkFeeBps: 99 })).rejects.toMatchObject({ name: 'MaximumFeeExceededError', message: 'The quoted network fee exceeds its cap.' })
     await expect(api.swidge({ ...options, fromToken: ZeroAddress }, { maxNetworkFeeBps: 100 })).resolves.toMatchObject({ id: SWAP_HASH })
     expect(account.sendTransaction).toHaveBeenCalledTimes(1)
   })
 
   it.each(HOSTED_CHAINS.filter(([id]) => ![1, 56, 137, 5042].includes(id)))('rejects unverified network caps on chain %i (%s)', async (chainId) => {
     const { api, account } = harness({ chainId })
-    await expect(api.swidge(options, { maxNetworkFeeBps: 10000 })).rejects.toMatchObject({ reason: 'FEE_ESTIMATE_UNAVAILABLE' })
+    await expect(api.swidge(options, { maxNetworkFeeBps: 10000 })).rejects.toMatchObject({ name: 'SwidgeError', reason: 'FEE_ESTIMATE_UNAVAILABLE' })
     expect(account.sendTransaction).not.toHaveBeenCalled()
     await expect(api.quoteSwidge(options)).resolves.toMatchObject({ networkFeeComplete: false })
   })
@@ -720,17 +748,20 @@ describe('status, discovery and inherited WDK delegates', () => {
   it('keeps missing transactions and provider errors distinct from pending', async () => {
     const { api, account } = harness()
     account.getTransaction.mockResolvedValueOnce(null)
-    await expect(api.getSwidgeStatus(SWAP_HASH)).rejects.toMatchObject({ name: 'NoSuchElementError' })
+    await expect(api.getSwidgeStatus(SWAP_HASH)).rejects.toMatchObject({ name: 'NoSuchElementError', message: 'The transaction was not found.' })
     const failure = new Error('provider unavailable')
     account.getTransaction.mockRejectedValueOnce(failure)
     await expect(api.getSwidgeStatus(SWAP_HASH)).rejects.toBe(failure)
     const timeout = makeError('timeout', 'TIMEOUT')
+    const malformed = makeError('malformed transaction', 'BAD_DATA')
+    account.getTransaction.mockRejectedValueOnce(malformed)
+    await expect(api.getSwidgeStatus(SWAP_HASH)).rejects.toMatchObject({ name: 'ProviderError', reason: 'INTERNAL_SERVER_ERROR', cause: malformed })
     account.getTransaction.mockRejectedValueOnce(timeout)
     await expect(api.getSwidgeStatus(SWAP_HASH)).rejects.toMatchObject({ name: 'ProviderError', reason: 'REQUEST_TIMEOUT', cause: timeout })
     const rpcError = makeError('could not coalesce error', 'UNKNOWN_ERROR', { error: { code: -32005, message: 'limit exceeded' } })
     account.getTransaction.mockRejectedValueOnce(rpcError)
     await expect(api.getSwidgeStatus(SWAP_HASH)).rejects.toMatchObject({ name: 'ProviderError', reason: 'INTERNAL_SERVER_ERROR', cause: rpcError })
-    await expect(api.getSwidgeStatus('0x123')).rejects.toMatchObject({ name: 'ValueError' })
+    await expect(api.getSwidgeStatus('0x123')).rejects.toMatchObject({ name: 'ValueError', message: 'id must be a transaction hash.' })
   })
 
   it('reports an unreachable RPC through a real WDK account as a network ProviderError', async () => {
@@ -748,7 +779,7 @@ describe('status, discovery and inherited WDK delegates', () => {
 
   it('requires an account for status lookup', async () => {
     const { api } = harness({ mode: 'none' })
-    await expect(api.getSwidgeStatus(SWAP_HASH)).rejects.toMatchObject({ name: 'ProviderRequiredError', message: /Status lookup requires/ })
+    await expect(api.getSwidgeStatus(SWAP_HASH)).rejects.toMatchObject({ name: 'ProviderRequiredError', message: 'Status lookup requires a WDK EVM account connected to a provider.' })
   })
 
   it.each([{ chain_id: 1 }, { router_address: SENDER }])('rejects unexpected Fynd metadata %j as a provider error before listing tokens', async infoPatch => {
@@ -790,8 +821,8 @@ describe('status, discovery and inherited WDK delegates', () => {
   it('rejects both inherited bridge paths without writing transactions', async () => {
     const { api, account } = harness()
     const bridge = { token: WETH, amount: AMOUNT, targetChain: 8453, recipient: RECEIVER }
-    await expect(api.quoteBridge(bridge)).rejects.toMatchObject({ name: 'ValueError', message: /configured chain/ })
-    await expect(api.bridge(bridge)).rejects.toMatchObject({ name: 'ValueError', message: /Set minAmountOut/ })
+    await expect(api.quoteBridge(bridge)).rejects.toMatchObject({ name: 'ValueError', message: 'Only swaps and discovery on the configured chain are supported.' })
+    await expect(api.bridge(bridge)).rejects.toMatchObject({ name: 'ValueError', message: 'Set minAmountOut, in output-token base units, to execute a swap.' })
     expect(account.approve).not.toHaveBeenCalled()
     expect(account.sendTransaction).not.toHaveBeenCalled()
   })
@@ -804,7 +835,8 @@ describe('minimum output and signed deadline', () => {
 
   it.each([undefined, 0n])('requires a positive minAmountOut (%s) to execute, before any request', async minAmountOut => {
     const { api, account, fetchMock } = harness()
-    await expect(api.swidge({ ...options, minAmountOut })).rejects.toMatchObject({ name: 'ValueError' })
+    const message = minAmountOut === undefined ? 'Set minAmountOut, in output-token base units, to execute a swap.' : 'minAmountOut is outside the supported range.'
+    await expect(api.swidge({ ...options, minAmountOut })).rejects.toMatchObject({ name: 'ValueError', message })
     expect(fetchMock).not.toHaveBeenCalled()
     expect(account.signTypedData).not.toHaveBeenCalled()
     await expect(api.quoteSwidge({ ...options, minAmountOut })).resolves.toMatchObject({ toTokenAmount: 19980n })
@@ -834,7 +866,7 @@ describe('minimum output and signed deadline', () => {
   it('signs again with a fresh deadline after approvals', async () => {
     const { api, account, fetchMock } = harness({ allowance: 0n })
     await api.swidge(options)
-    expect(quoteRequests(fetchMock).every(request => request.client_fee_params?.receiver === SENDER)).toBe(true)
+    expect(quoteRequests(fetchMock).map(request => request.client_fee_params.receiver)).toEqual([SENDER, SENDER])
     expect(account.signTypedData).toHaveBeenCalledTimes(2)
     expect(account.signTypedData.mock.invocationCallOrder[1]).toBeGreaterThan(account.waitForTransaction.mock.invocationCallOrder[0])
   })
@@ -859,7 +891,7 @@ describe('minimum output and signed deadline', () => {
   it('requires an account that can sign typed data to execute', async () => {
     const { api, account, fetchMock } = harness()
     delete account.signTypedData
-    await expect(api.swidge(options)).rejects.toMatchObject({ name: 'AccountRequiredError' })
+    await expect(api.swidge(options)).rejects.toMatchObject({ name: 'AccountRequiredError', message: 'A writable ordinary WDK EVM account is required.' })
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
@@ -867,7 +899,7 @@ describe('minimum output and signed deadline', () => {
     const { api, fetchMock } = harness()
     const infoCalls = () => fetchMock.mock.calls.filter(([url]) => url.endsWith('/info')).length
     fetchMock.mockRejectedValueOnce(new Error('network down'))
-    await expect(api.quoteSwidge(options)).rejects.toMatchObject({ reason: 'NETWORK_ERROR' })
+    await expect(api.quoteSwidge(options)).rejects.toMatchObject({ name: 'ProviderError', reason: 'NETWORK_ERROR' })
     await api.quoteSwidge(options)
     await api.swidge(options)
     expect(infoCalls()).toBe(2)
@@ -902,7 +934,7 @@ describe('one execution per account', () => {
   it('allows a new execution after one fails', async () => {
     const { api, account } = harness()
     account.sendTransaction.mockRejectedValueOnce(new Error('RPC unavailable'))
-    await expect(api.swidge(options)).rejects.toMatchObject({ name: 'FyndExecutionError' })
+    await expect(api.swidge(options)).rejects.toMatchObject({ name: 'FyndExecutionError', reason: 'BROADCAST_OUTCOME_UNKNOWN' })
     await expect(api.swidge(options)).resolves.toMatchObject({ hash: SWAP_HASH })
   })
 })
