@@ -298,6 +298,11 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
     let submissionUnknown = false
     /** @param {unknown} error @returns {never} */
     const rejected = error => {
+      // WDK estimates again inside approve/sendTransaction, before signing or broadcasting.
+      if (isError(error, 'CALL_EXCEPTION') && error.action === 'estimateGas' && error.data == null) {
+        submissionUnknown = false
+        throw new ProviderError('The RPC provider request failed.', { reason: ProviderErrorReason.INTERNAL_SERVER_ERROR, cause: error })
+      }
       if (BEFORE_BROADCAST.has(/** @type {Error} */ (error)?.name) || simulationFailed(error)) submissionUnknown = false
       throw error
     }
@@ -348,8 +353,7 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
       const result = this.#resultQuote(prepared)
       return { ...result, id: submitted.hash, hash: submitted.hash, transactions }
     } catch (cause) {
-      // Nothing was broadcast, so WDK's own error is the whole story.
-      if (!transactions.length && !submissionUnknown && BEFORE_BROADCAST.has(/** @type {Error} */ (cause)?.name)) throw cause
+      if (!transactions.length && !submissionUnknown && (cause instanceof ProviderError || BEFORE_BROADCAST.has(/** @type {Error} */ (cause)?.name))) throw cause
       throw new FyndExecutionError(stage, transactions, submissionUnknown, cause)
     }
   }

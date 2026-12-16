@@ -155,7 +155,7 @@ describe('HTTP failures and configuration', () => {
   it('wraps network exceptions with their cause, without retrying', async () => {
     const failure = new TypeError('fetch failed', { cause: new Error('unexpected redirect') })
     fetchMock.mockRejectedValue(failure)
-    await expect(api.info()).rejects.toMatchObject({ message: 'Fynd network request failed.', reason: 'NETWORK_ERROR', cause: failure })
+    await expect(api.info()).rejects.toMatchObject({ name: 'ProviderError', message: 'Fynd network request failed.', reason: 'NETWORK_ERROR', cause: failure })
     expect(fetchMock.mock.calls[0][1].redirect).toBe('error')
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
@@ -253,7 +253,7 @@ describe('complete token discovery', () => {
       return Response.json({ tokens: [token(2)], total: 2, block: 123 })
     })
     const client = new FyndApi({ chain: 'ethereum', timeoutMs: 100 })
-    await expect(client.tokens()).rejects.toMatchObject({ reason: 'REQUEST_TIMEOUT' })
+    await expect(client.tokens()).rejects.toMatchObject({ name: 'ProviderError', reason: 'REQUEST_TIMEOUT' })
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 })

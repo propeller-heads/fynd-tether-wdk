@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:http'
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process'
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AbiCoder, Contract, Interface, JsonRpcProvider, MaxUint256, ZeroAddress, toBeHex } from 'ethers'
 import WDK from '@tetherto/wdk'
 import WalletManagerEvm from '@tetherto/wdk-wallet-evm'
@@ -157,6 +157,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   wdk?.dispose()
   wdk = undefined
   if (provider && snapshot) {
@@ -280,7 +281,7 @@ describe('published WDK account against local fixture contracts', () => {
   it('rejects a network-capped unapproved ERC20 swap before any approval', async () => {
     const nonce = await provider.getTransactionCount(sender)
     await expect(protocol.swidge(options(), { maxNetworkFeeBps: 100 })).rejects.toMatchObject({
-      reason: 'FEE_ESTIMATE_UNAVAILABLE'
+      name: 'SwidgeError', reason: 'FEE_ESTIMATE_UNAVAILABLE'
     })
     expect(await provider.getTransactionCount(sender)).toBe(nonce)
     expect(await account.getAllowance(inputToken, router)).toBe(0n)
@@ -289,10 +290,17 @@ describe('published WDK account against local fixture contracts', () => {
     expect(quoteCalls[0].encoded).toBe(true)
   }, 15000)
 
-  it('executes a network-capped preapproved ERC20 swap after valuing the full input trade', async () => {
+  it('keeps a preapproved ERC20 swap within its cap when gas prices rise before signing', async () => {
     await wait((await account.approve({ token: inputToken, spender: router, amount: inputAmount })).hash)
     const nonce = await provider.getTransactionCount(sender)
+    const send = account.sendTransaction.bind(account)
+    vi.spyOn(account, 'sendTransaction').mockImplementationOnce(tx => {
+      // At this rate even 21,000 gas would exceed 1% of the 1 ETH input valuation.
+      vi.spyOn(provider, 'getFeeData').mockResolvedValue({ maxFeePerGas: 10n ** 12n, maxPriorityFeePerGas: 10n ** 9n, gasPrice: 10n ** 12n })
+      return send(tx)
+    })
     const result = await protocol.swidge(options(), { maxNetworkFeeBps: 100 })
+    expect(account.sendTransaction).toHaveBeenCalledTimes(1)
     expect(result.networkFeeComplete).toBe(true)
     expect(result.transactions.map(tx => tx.type)).toEqual(['source'])
     expect(quoteCalls.map(call => call.encoded)).toEqual([true, false])
