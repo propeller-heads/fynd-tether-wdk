@@ -21,6 +21,9 @@ const SIGNATURE = '0x' + 'ab'.repeat(65)
 const PLACEHOLDER = '0x' + '00'.repeat(65)
 const hash = n => `0x${n.toString(16).padStart(64, '0')}`
 const SWAP_HASH = hash(100)
+const emptyRevert = makeError('missing revert data', 'CALL_EXCEPTION', {
+  action: 'estimateGas', data: null, info: { error: { code: -32000, message: 'execution reverted' } }
+})
 const HOSTED_CHAINS = [
   [1, 'ethereum', 'Ethereum', 'ETH'], [8453, 'base', 'Base', 'ETH'],
   [42161, 'arbitrum', 'Arbitrum', 'ETH'], [56, 'bsc', 'BNB Smart Chain', 'BNB'],
@@ -486,6 +489,24 @@ describe('allowances, fresh execution and partial progress', () => {
     await expect(api.quoteSwidge(options)).rejects.toMatchObject({ name, ...expected, cause: failure })
   })
 
+  it('falls back to Fynd gas when USD₮ transferFrom reverts without data before approval', async () => {
+    const { api, account, state } = harness({ allowance: 0n })
+    state.quotePatch = { gas_price: '3' }
+    account.quoteSendTransaction.mockResolvedValueOnce({ fee: 11n }).mockRejectedValueOnce(emptyRevert)
+    const quote = await api.quoteSwidge({ ...options, fromToken: USDT })
+    expect(quote.networkFeeComplete).toBe(false)
+    expect(quote.fees[0]).toMatchObject({ type: 'network', amount: 311n })
+  })
+
+  it.each(['approve', 'sendTransaction'])('recognizes an empty revert during the final %s estimate', async method => {
+    const { api, account } = harness({ allowance: method === 'approve' ? 0n : AMOUNT })
+    account[method].mockRejectedValue(emptyRevert)
+    await expect(api.swidge(options)).rejects.toMatchObject({
+      name: 'FyndExecutionError', reason: 'EXECUTION_REVERTED', cause: emptyRevert,
+      stage: method === 'approve' ? 'approval' : 'swap submission', transactions: [], submissionUnknown: false
+    })
+  })
+
   it.each(['approve', 'sendTransaction'])('reports a rate limit during the final %s estimate as a provider failure', async method => {
     const { api, account } = harness({ allowance: method === 'approve' ? 0n : AMOUNT })
     const failure = makeError('missing revert data', 'CALL_EXCEPTION', { action: 'estimateGas', data: null })
@@ -707,6 +728,39 @@ describe('requested fee caps', () => {
     await expect(api.swidge(options, { maxProtocolFeeBps: 10 })).rejects.toMatchObject({
       name: 'FyndExecutionError', reason: 'EXECUTION_FAILED', transactions: [{ hash: hash(1) }],
       cause: { name: 'MaximumFeeExceededError', message: 'The quoted protocol fee exceeds its cap.' }
+    })
+    expect(account.sendTransaction).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['an empty revert', emptyRevert, 'EXECUTION_REVERTED'],
+    ['revert data', makeError('execution reverted', 'CALL_EXCEPTION', { data: '0x' }), 'EXECUTION_REVERTED'],
+    ['insufficient funds', makeError('insufficient funds', 'INSUFFICIENT_FUNDS'), 'INSUFFICIENT_BALANCE']
+  ])('reports %s during capped and JIT gas estimates as a known simulation failure', async (_label, failure, reason) => {
+    const capped = harness()
+    capped.account._provider.estimateGas.mockRejectedValue(failure)
+    await expect(capped.api.swidge(options, { maxNetworkFeeBps: 100 })).rejects.toMatchObject({
+      name: 'FyndExecutionError', reason, stage: 'swap submission', submissionUnknown: false, transactions: [], cause: failure
+    })
+    expect(capped.account.sendTransaction).not.toHaveBeenCalled()
+
+    const jit = harness({ allowance: 0n, config: { jitRouter: true } })
+    jit.state.destination = JIT_ROUTER
+    jit.account._provider.estimateGas.mockRejectedValue(failure)
+    await expect(jit.api.swidge(options)).rejects.toMatchObject({
+      name: 'FyndExecutionError', reason, stage: 'swap submission', submissionUnknown: false,
+      transactions: [{ hash: hash(1), chain: 1, type: 'approval' }], cause: failure
+    })
+    expect(jit.account.sendTransaction).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])('keeps a rate limit on a direct gas estimate as a provider failure (JIT: %s)', async jitRouter => {
+    const { api, account, state } = harness({ config: { jitRouter } })
+    if (jitRouter) state.destination = JIT_ROUTER
+    const failure = makeError('missing revert data', 'CALL_EXCEPTION', { action: 'estimateGas', data: null, info: { error: { message: 'rate limited' } } })
+    account._provider.estimateGas.mockRejectedValue(failure)
+    await expect(api.swidge(options, jitRouter ? {} : { maxNetworkFeeBps: 100 })).rejects.toMatchObject({
+      name: 'ProviderError', reason: 'INTERNAL_SERVER_ERROR', cause: failure
     })
     expect(account.sendTransaction).not.toHaveBeenCalled()
   })

@@ -1,4 +1,10 @@
 /**
+ * ethers also reports rate limits as CALL_EXCEPTION. Check the node's message,
+ * not ethers' own "missing revert data" message.
+ * @param {unknown} error
+ */
+export function isRevert(error: unknown): boolean;
+/**
  * Execution failure with a reason, the original cause and transaction progress for reconciliation.
  */
 export class FyndExecutionError extends SwidgeError {
