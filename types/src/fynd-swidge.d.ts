@@ -46,8 +46,8 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
      *   Fynd targets FyndJITRouter without `jitRouter: true` (`UNSUPPORTED_ROUTER`), a network fee cap cannot be
      *   checked or a FyndJITRouter swap has no account provider to estimate its gas (`FEE_ESTIMATE_UNAVAILABLE`),
      *   or another swap from the account is executing (`EXECUTION_IN_PROGRESS`).
-     * @throws {FyndExecutionError} If execution stops after it began sending: a transaction was or may have
-     *   been broadcast, or the wallet rejected one in simulation (`submissionUnknown` is then false).
+     * @throws {FyndExecutionError} If a transaction was or may have been broadcast, or a pre-broadcast
+     *   simulation rejected it (`submissionUnknown` is then false).
      *   `reason` identifies the cause or an unknown broadcast outcome.
      */
     swidge(options: SwidgeOptions, config?: SwidgeProtocolConfig): Promise<FyndSwidgeResult>;

@@ -18,7 +18,7 @@ import { AccountRequiredError, ReadOnlyAccountRequiredError, SwidgeProtocol, Swi
 import { FyndApi } from './fynd-api.js'
 import { CHAINS, clientFeeTypedData, insertSignature, validateTransaction } from './router.js'
 import { NATIVE, address, amount, cap, enforceCap, minimumForSlippage, slippage, token } from './amounts.js'
-import { FyndExecutionError } from './errors.js'
+import { FyndExecutionError, isRevert } from './errors.js'
 
 /** @typedef {import('@tetherto/wdk-wallet-evm').WalletAccountEvm} WritableAccount */
 /** @typedef {import('@tetherto/wdk-wallet-evm').WalletAccountReadOnlyEvm | WritableAccount} EvmAccount */
@@ -97,7 +97,7 @@ function hasEvmAllowance (account) {
 
 /** @param {unknown} error */
 function simulationFailed (error) {
-  return (isError(error, 'CALL_EXCEPTION') && error.data != null) || isError(error, 'INSUFFICIENT_FUNDS')
+  return isRevert(error) || isError(error, 'INSUFFICIENT_FUNDS')
 }
 
 /**
@@ -119,27 +119,16 @@ async function feeEstimate (quote) {
 }
 
 /**
- * Whether ethers reported a token read failure that is not a revert: a
- * `CALL_EXCEPTION` without revert data or a revert message (ethers files every `eth_call`
- * error, such as a rate limit, as `CALL_EXCEPTION`).
- * @param {unknown} error
+ * Map provider failures without masking simulation failures during execution.
+ * @template T @param {() => Promise<T>} call @param {'read' | 'allowance' | 'estimateGas'} [operation]
  */
-function jsonRpcFailure (error) {
-  const rpcError = /** @type {{info?: {error?: {message?: unknown}}}} */ (error)?.info?.error
-  return !!rpcError && isError(error, 'CALL_EXCEPTION') && error.data == null && !/revert/i.test(String(rpcError.message))
-}
-
-/**
- * Run an account RPC read, mapping RPC failures to ProviderError and, for token reads,
- * a reverted or undecodable ERC-20 call to InvalidTokenError. Other errors pass through.
- * @template T @param {() => Promise<T>} call @param {boolean} [tokenRead]
- */
-async function rpc (call, tokenRead = false) {
+async function rpc (call, operation = 'read') {
   try {
     return await call()
   } catch (error) {
+    if (operation === 'estimateGas' && simulationFailed(error)) throw error
     const code = /** @type {{code?: unknown}} */ (error)?.code
-    if (tokenRead && ((isError(error, 'CALL_EXCEPTION') && !jsonRpcFailure(error)) || isError(error, 'BAD_DATA'))) {
+    if (operation === 'allowance' && (isRevert(error) || isError(error, 'BAD_DATA') || (isError(error, 'CALL_EXCEPTION') && !error.info?.error))) {
       throw new InvalidTokenError('fromToken is not an ERC-20 token on this chain.', { cause: error })
     }
     // ethers errors have a code and shortMessage; leave unrelated wallet and application errors intact.
@@ -247,8 +236,8 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
    *   Fynd targets FyndJITRouter without `jitRouter: true` (`UNSUPPORTED_ROUTER`), a network fee cap cannot be
    *   checked or a FyndJITRouter swap has no account provider to estimate its gas (`FEE_ESTIMATE_UNAVAILABLE`),
    *   or another swap from the account is executing (`EXECUTION_IN_PROGRESS`).
-   * @throws {FyndExecutionError} If execution stops after it began sending: a transaction was or may have
-   *   been broadcast, or the wallet rejected one in simulation (`submissionUnknown` is then false).
+   * @throws {FyndExecutionError} If a transaction was or may have been broadcast, or a pre-broadcast
+   *   simulation rejected it (`submissionUnknown` is then false).
    *   `reason` identifies the cause or an unknown broadcast outcome.
    */
   async swidge (options, config = {}) {
@@ -290,24 +279,25 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
    */
   async #execute (account, options, limits) {
     let prepared = await this.#prepare(options, true)
-    await this.#enforceLimits(prepared, limits)
     /** @type {SwidgeTransaction[]} */
     const transactions = []
     /** @type {import('./errors.js').FyndExecutionStage} */
-    let stage = 'approval'
+    let stage = 'swap submission'
     let submissionUnknown = false
     /** @param {unknown} error @returns {never} */
     const rejected = error => {
       // WDK estimates again inside approve/sendTransaction, before signing or broadcasting.
-      if (isError(error, 'CALL_EXCEPTION') && error.action === 'estimateGas' && error.data == null) {
+      if (BEFORE_BROADCAST.has(/** @type {Error} */ (error)?.name) || simulationFailed(error)) {
+        submissionUnknown = false
+      } else if (isError(error, 'CALL_EXCEPTION') && error.action === 'estimateGas') {
         submissionUnknown = false
         throw new ProviderError('The RPC provider request failed.', { reason: ProviderErrorReason.INTERNAL_SERVER_ERROR, cause: error })
       }
-      if (BEFORE_BROADCAST.has(/** @type {Error} */ (error)?.name) || simulationFailed(error)) submissionUnknown = false
       throw error
     }
     let spent = 0n
     try {
+      await this.#enforceLimits(prepared, limits)
       // Approve the router the quote names, then requote. In JIT router mode the requote can name
       // the other Ethereum router: approve that one too, once. Any other shortfall stops.
       for (let round = 1; prepared.approvals.length; round++) {
@@ -340,7 +330,7 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
       let transaction = prepared.transaction
       if ('jitRouter' in this.#chain && transaction.to === this.#chain.jitRouter) {
         const { request, transaction: signed } = prepared
-        const gas = await rpc(() => this.#gasProvider().estimateGas({ from: request.sender, ...signed }))
+        const gas = await rpc(() => this.#gasProvider().estimateGas({ from: request.sender, ...signed }), 'estimateGas')
         transaction = { ...signed, gasLimit: gas + JIT_GAS_HEADROOM }
       }
       submissionUnknown = true
@@ -353,7 +343,7 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
       const result = this.#resultQuote(prepared)
       return { ...result, id: submitted.hash, hash: submitted.hash, transactions }
     } catch (cause) {
-      if (!transactions.length && !submissionUnknown && (cause instanceof ProviderError || BEFORE_BROADCAST.has(/** @type {Error} */ (cause)?.name))) throw cause
+      if (!transactions.length && !submissionUnknown && !simulationFailed(cause)) throw cause
       throw new FyndExecutionError(stage, transactions, submissionUnknown, cause)
     }
   }
@@ -526,7 +516,7 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
       // WDK otherwise chooses gas and fees again at signing. Check the envelope we actually send.
       const provider = this.#gasProvider()
       if (typeof provider.getFeeData !== 'function') throw new SwidgeError('The account cannot quote gas prices.', { reason: 'FEE_ESTIMATE_UNAVAILABLE' })
-      const gasLimit = await rpc(() => provider.estimateGas({ from: request.sender, ...transaction }))
+      const gasLimit = await rpc(() => provider.estimateGas({ from: request.sender, ...transaction }), 'estimateGas')
       const { maxFeePerGas, maxPriorityFeePerGas, gasPrice } = await rpc(() => provider.getFeeData())
       const rate = maxFeePerGas ?? gasPrice
       if (rate == null || rate <= 0n || gasLimit <= 0n || (maxFeePerGas != null && maxPriorityFeePerGas == null)) {
@@ -557,7 +547,7 @@ export default class FyndSwidgeProtocol extends SwidgeProtocol {
   async #approvalAmounts (tokenIn, amountIn, spender) {
     const account = this.#account
     if (tokenIn === NATIVE || !account) return []
-    const allowance = amount(await rpc(() => account.getAllowance(tokenIn, spender), true), 'allowance', true)
+    const allowance = amount(await rpc(() => account.getAllowance(tokenIn, spender), 'allowance'), 'allowance', true)
     if (allowance >= amountIn) return []
     return this.#chain.id === 1 && tokenIn === USDT && allowance > 0n ? [0n, amountIn] : [amountIn]
   }
